@@ -415,7 +415,9 @@ CREATE TABLE public.invited_talk_submissions (
     file_url character varying,
     track_id uuid,
     paper_id uuid DEFAULT gen_random_uuid() NOT NULL,
-    profile_photo character varying
+    profile_photo character varying,
+    about_me text,
+    manually_added boolean DEFAULT false NOT NULL
 );
 
 

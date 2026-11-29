@@ -6335,6 +6335,77 @@ await pool.query(
 
 });
 
+// Lets a chair record an invited speaker's full invited-talk entry directly
+// (name, email, photo, title, abstract, about me) for a speaker who already
+// agreed offline and won't use the portal themselves. Deliberately never
+// calls sendMail and never creates a `users` row/password-setup link -
+// unlike /add-invitee, this must not notify the speaker at all. The
+// resulting invited_talk_submissions row is flagged manually_added so the
+// UI can badge it.
+app.post("/add-invitee-manual", checkChairAuth, (req, res) => {
+  upload.single("profile_photo")(req, res, (err) => {
+    const conference_id = req.body?.conference_id;
+    if (err instanceof multer.MulterError) {
+      const message = err.code === "LIMIT_FILE_SIZE"
+        ? "File size exceeds 4MB limit. Please upload a smaller photo."
+        : err.message;
+      return res.redirect(`/chair/dashboard/invited-talks/${conference_id}?message=Error: ${message}`);
+    }
+
+    (async () => {
+      if (csrfRejectUnlessSkipped(req, res, `/chair/dashboard/invited-talks/${conference_id}`)) return;
+
+      const { name, email, title, abstract, about_me } = req.body;
+      if (!conference_id || !name || !email || !title || !abstract) {
+        return res.redirect(`/chair/dashboard/invited-talks/${conference_id}?message=` + encodeURIComponent("Name, email, title and abstract are required."));
+      }
+      if (!(await chairOwnsConference(req.user.email, conference_id))) {
+        return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+      }
+      if (!req.file) {
+        return res.redirect(`/chair/dashboard/invited-talks/${conference_id}?message=` + encodeURIComponent("A photograph is required."));
+      }
+      if (!isAllowedImage(req.file)) {
+        return res.redirect(`/chair/dashboard/invited-talks/${conference_id}?message=` + encodeURIComponent("Error: Only JPG, JPEG, PNG, and WEBP images are allowed for the photograph."));
+      }
+
+      try {
+        const existingInvitee = await pool.query(
+          "select 1 from invitees where conference_id = $1 and lower(email) = lower($2)",
+          [conference_id, email]
+        );
+        if (existingInvitee.rows.length === 0) {
+          await pool.query(
+            `INSERT INTO invitees (conference_id, name, email) VALUES ($1, $2, $3);`,
+            [conference_id, name, email]
+          );
+        }
+
+        const profilePhotoUploadResult = await uploadBufferToCloudinary(req.file.buffer, {
+          resource_type: "image",
+          folder: "profile_photos",
+          public_id: `${sanitizeCloudinaryIdSegment(email)}-${Date.now()}`,
+        });
+
+        await pool.query(
+          `INSERT INTO invited_talk_submissions
+           (conference_id, invitee_email, title, abstract, about_me, profile_photo, manually_added, paper_id)
+           VALUES ($1, $2, $3, $4, $5, $6, true, gen_random_uuid())`,
+          [conference_id, email, title, abstract, about_me || null, profilePhotoUploadResult.secure_url]
+        );
+
+        return res.redirect(`/chair/dashboard/invited-talks/${conference_id}?message=` + encodeURIComponent("Invited speaker added manually. No email was sent."));
+      } catch (dbErr) {
+        console.error("Error manually adding invitee:", dbErr);
+        return res.redirect(`/chair/dashboard/invited-talks/${conference_id}?message=` + encodeURIComponent("Error adding invited speaker."));
+      }
+    })().catch((asyncErr) => {
+      console.error("Error manually adding invitee:", asyncErr);
+      return res.redirect(`/chair/dashboard/invited-talks/${conference_id}?message=` + encodeURIComponent("Error adding invited speaker."));
+    });
+  });
+});
+
 // Revokes an invitee: removes the `invitees` row and the matching
 // conference_roles "invitee" row together, so a later login's JWT no longer
 // carries the role. Without this, nothing ever cleared conference_roles,
