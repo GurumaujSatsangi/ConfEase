@@ -803,6 +803,15 @@ table td, table th {
   margin-top: 0.25rem;
 }
 
+/* A <button class="btn btn-link"> (e.g. Delete Submission) doesn't inherit
+   font-size from its parent the way a plain <a> does - Bootstrap's .btn
+   sets its own font-size explicitly, which otherwise renders it visibly
+   larger than the <a> links sharing this list. Force it back to match. */
+.submission-action-list .btn-link {
+  font-size: inherit;
+  vertical-align: baseline;
+}
+
 /* Print styles */
 @media print {
   .navbar, .btn, .accordion-button {
