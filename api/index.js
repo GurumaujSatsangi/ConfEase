@@ -2602,6 +2602,46 @@ app.get("/submission/desk-reject-reviews/:id", checkAuth, async (req, res) => {
   });
 });
 
+// Read-only consolidated review page for a Rejected submission, linked from
+// the chair's Manage Submissions Status column. Shows the same reviews the
+// "Review Details" modal on that page already does, but as its own page
+// (so it can be opened in a new tab) scoped to Rejected papers only.
+// Modeled on GET /submission/final-camera-ready/primary-author/:id's
+// reviewer-feedback section, minus the camera-ready file upload form.
+app.get("/chair/dashboard/rejected-reviews/:id", checkChairAuth, async (req, res) => {
+  const submission_id = req.params.id;
+  try {
+    const submissionResult = await pool.query(
+      "select submission_id, conference_id, title, paper_number, submission_status, remarks from submissions where submission_id = $1",
+      [submission_id]
+    );
+    const submission = submissionResult.rows[0];
+    if (!submission) {
+      return res.redirect("/chair/dashboard?message=Submission not found.");
+    }
+    if (!(await chairOwnsConference(req.user.email, submission.conference_id))) {
+      return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+    }
+    if (submission.submission_status !== "Rejected") {
+      return res.redirect(`/chair/dashboard/view-submissions/${submission.conference_id}?message=` + encodeURIComponent("Reviews are only available here for a rejected submission."));
+    }
+
+    const [reviewerResult, revisedResult] = await Promise.all([
+      pool.query("select * from peer_review where submission_id = $1", [submission_id]),
+      pool.query("select * from revised_submissions where submission_id = $1", [submission_id]),
+    ]);
+
+    return res.render("rejected-reviews.ejs", {
+      submission,
+      reviewerRemarks: reviewerResult.rows,
+      revisedSubmissionData: revisedResult.rows,
+    });
+  } catch (err) {
+    console.error("Error loading rejected-submission reviews:", err);
+    return res.redirect("/chair/dashboard?message=" + encodeURIComponent("An unexpected error occurred while loading these reviews."));
+  }
+});
+
 app.get("/reviewer/:id", checkAuth, async(req,res)=>{
   if (!hasConferenceRole(req.user, req.params.id, "reviewer")) {
     return res.redirect("/dashboard?message=Reviewer role not found in your current session for this conference. If a chair has just assigned you as a reviewer, please log out and log back in. If you think this is an error, please reach out to the conference chair.");
@@ -3432,6 +3472,132 @@ try {
   // logged server-side above; the chair only needs a generic message.
   return res.redirect("/chair/dashboard/view-submissions/"+conference_id+"?message=" + encodeURIComponent("An unexpected error occurred while publishing review results. Please try again or contact support."));
 }
+});
+
+// The chair's own final decision for one submission - distinct from a
+// meta-reviewer's recommendation (POST /submit-meta-reviewer-decision/:id):
+// the meta-reviewer's call is advisory only, and the chair may agree with
+// it, override it, or decide a submission that never had one at all. Both
+// land in the same meta_reviewer_decision staging table (unique on
+// submission_id) - whichever was saved most recently, chair or
+// meta-reviewer, is what POST /publish/review-results and the
+// per-submission POST /chair/dashboard/publish-submission-decision/:id
+// below actually apply and email.
+app.post("/chair/dashboard/submit-final-decision/:id", checkChairAuth, async (req, res) => {
+  const submission_id = req.params.id;
+  try {
+    const submissionResult = await pool.query(
+      "select conference_id, track_id from submissions where submission_id = $1",
+      [submission_id]
+    );
+    const submission = submissionResult.rows[0];
+    if (!submission) {
+      return res.redirect("/chair/dashboard?message=Submission not found.");
+    }
+    if (!(await chairOwnsConference(req.user.email, submission.conference_id))) {
+      return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+    }
+
+    const { status, remarks } = req.body;
+    if (!SUBMISSION_DECIDED_STATUSES.includes(status)) {
+      return res.redirect(`/chair/dashboard/view-submissions/${submission.conference_id}?message=` + encodeURIComponent("Not a valid final decision."));
+    }
+    // Same enforcement as POST /submit-meta-reviewer-decision/:id - the
+    // dropdown already hides whichever acceptance option this Track
+    // doesn't allow, this is what actually stops it being chosen by
+    // posting directly.
+    if (!isDecisionAllowed(status, await getAllowedDecisionsForTrack(submission.track_id))) {
+      return res.redirect(`/chair/dashboard/view-submissions/${submission.conference_id}?message=` + encodeURIComponent("That decision is not available for this submission's Track."));
+    }
+
+    await pool.query(
+      "insert into meta_reviewer_decision (submission_id, status, remarks) values($1,$2,$3) on conflict (submission_id) do update set status = excluded.status, remarks = excluded.remarks",
+      [submission_id, status, remarks]
+    );
+
+    return res.redirect(`/chair/dashboard/view-submissions/${submission.conference_id}?message=` + encodeURIComponent("Final decision saved. Use \"Publish Results for This Submission\" (or Publish Review Results) to notify the author."));
+  } catch (err) {
+    console.error("Error submitting final decision:", err);
+    return res.redirect("/chair/dashboard?message=" + encodeURIComponent("An unexpected error occurred while saving the final decision."));
+  }
+});
+
+// Same apply-and-email behavior as POST /publish/review-results, but for a
+// single submission - so the chair can notify an author as soon as that
+// paper's decision is ready, instead of only being able to publish every
+// decided submission in the conference at once.
+app.post("/chair/dashboard/publish-submission-decision/:id", checkChairAuth, async (req, res) => {
+  const submission_id = req.params.id;
+  try {
+    const submissionResult = await pool.query(
+      "select submission_id, conference_id, title, primary_author, co_authors, paper_number from submissions where submission_id = $1",
+      [submission_id]
+    );
+    const submission = submissionResult.rows[0];
+    if (!submission) {
+      return res.redirect("/chair/dashboard?message=Submission not found.");
+    }
+    if (!(await chairOwnsConference(req.user.email, submission.conference_id))) {
+      return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+    }
+
+    const decisionResult = await pool.query(
+      "select status, remarks from meta_reviewer_decision where submission_id = $1",
+      [submission_id]
+    );
+    const decision = decisionResult.rows[0];
+    if (!decision) {
+      return res.redirect(`/chair/dashboard/view-submissions/${submission.conference_id}?message=` + encodeURIComponent("This paper doesn't have a final decision submitted yet."));
+    }
+
+    // Same all-or-nothing transaction as /publish/review-results (DB-06,
+    // security-audit/COMPLETE_FINDINGS_REGISTER.md) - applying the decision
+    // and clearing the staging row must not be allowed to split apart.
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "update submissions set submission_status = $1, remarks = $2 where submission_id = $3",
+        [decision.status, decision.remarks, submission_id]
+      );
+      await client.query("delete from meta_reviewer_decision where submission_id = $1", [submission_id]);
+      await client.query("COMMIT");
+    } catch (txErr) {
+      await client.query("ROLLBACK");
+      throw txErr;
+    } finally {
+      client.release();
+    }
+
+    await invalidateConferenceSubmissionCache([submission.primary_author, ...(submission.co_authors || [])], submission.conference_id);
+
+    const conferenceResult = await pool.query("select title from conferences where conference_id = $1", [submission.conference_id]);
+    let failureNote = "";
+    try {
+      const authorName = await getUserDisplayName(submission.primary_author);
+      await sendSubmissionLifecycleEmail(
+        submission.primary_author,
+        "peer_review_decision",
+        {
+          authorName,
+          conferenceName: conferenceResult.rows[0]?.title,
+          title: submission.title,
+          paperId: formatPaperId(submission.paper_number),
+          decision: decision.status,
+          reviewerComments: decision.remarks,
+        },
+        submission.co_authors
+      );
+    } catch (mailErr) {
+      console.error(`Error notifying ${submission.primary_author} of their decision (submission ${submission_id}):`, mailErr);
+      failureNote = " (the notification email failed to send - check logs)";
+    }
+
+    return res.redirect(`/chair/dashboard/view-submissions/${submission.conference_id}?message=` + encodeURIComponent(`Results published for this paper!${failureNote}`));
+  } catch (err) {
+    console.error("Error publishing submission decision:", err);
+    return res.redirect("/chair/dashboard?message=" + encodeURIComponent("An unexpected error occurred while publishing this paper's results."));
+  }
 });
 
 app.get("/chair/dashboard/edit-sessions/:id", checkChairAuth, async (req, res) => {
@@ -9489,7 +9655,10 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
     // "Change Track" modal below - same label format as the author-facing
     // submission form).
     const tracksResult = await pool.query(
-      `SELECT t.*, g.group_name FROM conference_tracks t
+      `SELECT t.*, g.group_name,
+              coalesce(g.allow_oral_decision, true) as allow_oral_decision,
+              coalesce(g.allow_poster_decision, true) as allow_poster_decision
+       FROM conference_tracks t
        LEFT JOIN conference_groups g ON g.group_id = t.group_id
        WHERE t.conference_id = $1
        ORDER BY g.group_name NULLS LAST, t.track_name;`,
@@ -9518,7 +9687,12 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
     // Track map for lookup (both the Subject Area's own name, and the
     // Track/group it belongs to)
     const trackMap = {};
-    tracks.forEach(t => (trackMap[t.track_id] = { track_name: t.track_name, group_name: t.group_name }));
+    tracks.forEach(t => (trackMap[t.track_id] = {
+      track_name: t.track_name,
+      group_name: t.group_name,
+      allow_oral: t.allow_oral_decision,
+      allow_poster: t.allow_poster_decision,
+    }));
 
     // Build set of all author emails
     const allEmails = new Set();
@@ -9548,6 +9722,13 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
       ...sub,
       track_name: trackMap[sub.track_id]?.track_name || "Unknown Subject Area",
       group_name: trackMap[sub.track_id]?.group_name || "Unknown Track",
+      // Which final decisions the chair's "Submit Final Decision" dropdown
+      // may offer below - same per-Track setting that already gates the
+      // meta-reviewer's own recommendation form (allow_oral_decision/
+      // allow_poster_decision on conference_groups). Defaults to allowed
+      // when the submission has no track yet, matching getAllowedDecisionsForTrack.
+      allowOral: trackMap[sub.track_id]?.allow_oral !== false,
+      allowPoster: trackMap[sub.track_id]?.allow_poster !== false,
       primary_author_formatted: formatNameEmail(sub.primary_author),
       co_authors_formatted: Array.isArray(sub.co_authors)
         ? sub.co_authors.map(formatNameEmail).join(", ")
@@ -9655,6 +9836,16 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
         s.metaDecisionLabel = decisionLabelForStatus(s.submission_status);
         s.metaDecisionPublished = !!s.remarks;
       }
+
+      // Drives both the "Submit Final Decision" form's prefill (whatever is
+      // sitting in meta_reviewer_decision right now - a meta-reviewer's
+      // recommendation, or the chair's own previously-saved final decision,
+      // whichever was saved most recently) and the "Publish Results for
+      // This Submission" button in the Actions column, which only makes
+      // sense to show once there's actually a decision waiting to publish.
+      s.hasPendingDecision = !!pendingMeta;
+      s.pendingDecisionStatus = pendingMeta ? pendingMeta.status : null;
+      s.pendingDecisionRemarks = pendingMeta ? pendingMeta.remarks : null;
     }
 
     const uniqueStatuses = [...new Set(submissions.map(sub => sub.submission_status))];

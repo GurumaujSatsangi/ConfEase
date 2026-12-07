@@ -192,6 +192,9 @@
                               'bg-secondary' %>">
                           <%= submission.submission_status %>
                         </span>
+                        <% if (submission.submission_status === 'Rejected') { %>
+                          <br><a href="/chair/dashboard/rejected-reviews/<%= submission.submission_id %>" target="_blank" class="small">Reviews</a>
+                        <% } %>
                        </td>
 
                       <td class="text-center">
@@ -208,6 +211,15 @@
 
                       <td class="text-center">
                         <div class="d-grid gap-2">
+                          <% if (submission.hasPendingDecision) { %>
+                            <form method="POST" action="/chair/dashboard/publish-submission-decision/<%= submission.submission_id %>" class="d-inline"
+                             onsubmit="return confirm('Publish the final decision for this paper now? This emails the author immediately.');">
+                            <button type="submit" class="btn btn-success btn-sm">
+                            <i class="bi bi-send-check"></i> Publish Results for This Submission
+                            </button>
+                            </form>
+                          <% } %>
+
                           <form method="POST" action="/chair/dashboard/request-co-author-update/<%= submission.submission_id %>" class="d-inline"
                            onsubmit="return confirm('Email the primary author to add their co-authors on the portal?');">
                           <button type="submit" class="btn btn-outline-secondary btn-sm">
@@ -417,6 +429,34 @@
 
                       <% if ((!submission.reviews || submission.reviews.length === 0) && (!submission.revisedReviews || submission.revisedReviews.length === 0) && !submission.remarks) { %>
                         <p class="text-muted text-center">No reviews yet.</p>
+                      <% } %>
+
+                      <% if (!submission.metaDecisionPublished) { %>
+                        <hr>
+                        <h6>Chair's Final Decision</h6>
+                        <p class="small text-muted">
+                          The meta-reviewer's recommendation above is only a recommendation - choose and submit the
+                          decision that will actually be emailed to the author and shown on their dashboard.
+                        </p>
+                        <form method="POST" action="/chair/dashboard/submit-final-decision/<%= submission.submission_id %>">
+                          <div class="mb-2">
+                            <select class="form-select form-select-sm" name="status" required>
+                              <option value="" disabled <%= !submission.pendingDecisionStatus ? 'selected' : '' %>>Select Decision...</option>
+                              <% if (submission.allowOral) { %>
+                                <option value="Accepted for Oral Presentation" <%= submission.pendingDecisionStatus === 'Accepted for Oral Presentation' ? 'selected' : '' %>>Accepted for Oral Presentation</option>
+                              <% } %>
+                              <% if (submission.allowPoster) { %>
+                                <option value="Accepted for Poster Presentation" <%= submission.pendingDecisionStatus === 'Accepted for Poster Presentation' ? 'selected' : '' %>>Accepted for Poster Presentation</option>
+                              <% } %>
+                              <option value="Revision Required" <%= submission.pendingDecisionStatus === 'Revision Required' ? 'selected' : '' %>>Revision Required</option>
+                              <option value="Rejected" <%= submission.pendingDecisionStatus === 'Rejected' ? 'selected' : '' %>>Rejected</option>
+                            </select>
+                          </div>
+                          <div class="mb-2">
+                            <textarea class="form-control form-control-sm" name="remarks" rows="3" placeholder="Remarks for the author" required><%= submission.pendingDecisionRemarks || '' %></textarea>
+                          </div>
+                          <button type="submit" class="btn btn-primary btn-sm">Submit Final Decision</button>
+                        </form>
                       <% } %>
                     </div>
                     <div class="modal-footer">

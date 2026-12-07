@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DEI CMT</title>
+    <link rel="shortcut icon" href="/dei_logo.png" type="image/x-icon" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <%- include('partials/dashboard/header') %>
+
+    <div class="container">
+      <h4>Reviews</h4>
+      <h6>Paper <%= submission.paper_number != null ? String(submission.paper_number).padStart(4, '0') : '—' %>: <%= submission.title %></h6>
+      <hr />
+
+      <div class="mt-4">
+        <h5>Reviewer Feedback</h5>
+
+        <% if (reviewerRemarks && reviewerRemarks.length > 0) { %>
+          <div class="accordion" id="reviewFeedbackAccordion">
+            <% reviewerRemarks.forEach((review, index) => { %>
+              <div class="accordion-item">
+                <h2 class="accordion-header" id="heading<%= index %>">
+                  <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#review<%= index %>" aria-expanded="false" aria-controls="review<%= index %>">
+                    <strong>Reviewer <%= index + 1 %></strong>
+                    <% if (review.mean_score) { %>
+                      <span class="badge bg-secondary ms-2">Score: <%= review.mean_score.toFixed(2) %>/5</span>
+                    <% } %>
+                  </button>
+                </h2>
+                <div id="review<%= index %>" class="accordion-collapse collapse" aria-labelledby="heading<%= index %>" data-bs-parent="#reviewFeedbackAccordion">
+                  <div class="accordion-body">
+                    <div class="mt-2">
+                      <h6><strong>Remarks</strong></h6>
+                      <div class="p-3 bg-light rounded">
+                        <% if (review.remarks && review.remarks.trim() !== '') { %>
+                          <%- sanitizeDescription(review.remarks) %>
+                        <% } else { %>
+                          <span class="text-muted"><em>No remarks provided by the reviewer.</em></span>
+                        <% } %>
+                      </div>
+                    </div>
+                    <div class="mt-3">
+                      <h6><strong>Acceptance Decision</strong></h6>
+                      <div class="p-3 bg-light rounded">
+                        <% if (review.acceptance_status) { %>
+                          <%= review.acceptance_status %>
+                        <% } else { %>
+                          <span class="text-muted"><em>No acceptance decision provided by the reviewer.</em></span>
+                        <% } %>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            <% }); %>
+          </div>
+        <% } else { %>
+          <div class="alert alert-warning">
+            <i class="bi bi-exclamation-triangle"></i> No reviewer feedback available.
+          </div>
+        <% } %>
+      </div>
+
+      <% if (revisedSubmissionData && revisedSubmissionData.length > 0) { %>
+        <div class="mt-4">
+          <h5>Re-Review Feedback (After Revision)</h5>
+          <div class="accordion" id="revisedFeedbackAccordion">
+            <% revisedSubmissionData.forEach((revisedData, index) => { %>
+              <div class="accordion-item">
+                <h2 class="accordion-header" id="headingRevised<%= index %>">
+                  <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#revisedReview<%= index %>" aria-expanded="false" aria-controls="revisedReview<%= index %>">
+                    <strong>Re-Reviewer <%= index + 1 %></strong>
+                    <% if (revisedData.mean_score) { %>
+                      <span class="badge bg-secondary ms-2">Score: <%= revisedData.mean_score.toFixed(2) %>/5</span>
+                    <% } %>
+                  </button>
+                </h2>
+                <div id="revisedReview<%= index %>" class="accordion-collapse collapse" aria-labelledby="headingRevised<%= index %>" data-bs-parent="#revisedFeedbackAccordion">
+                  <div class="accordion-body">
+                    <h6><strong>Remarks</strong></h6>
+                    <div class="p-3 bg-light rounded">
+                      <% if (revisedData.remarks && revisedData.remarks.trim() !== '') { %>
+                        <%- sanitizeDescription(revisedData.remarks) %>
+                      <% } else { %>
+                        <span class="text-muted"><em>No remarks provided.</em></span>
+                      <% } %>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            <% }); %>
+          </div>
+        </div>
+      <% } %>
+
+      <div class="mt-4 mb-4">
+        <h5>Final Chair Decision</h5>
+        <div class="p-3 bg-light rounded">
+          <p class="mb-2"><strong>Decision:</strong> Rejected</p>
+          <% if (submission.remarks) { %>
+            <%- sanitizeDescription(submission.remarks) %>
+          <% } else { %>
+            <span class="text-muted"><em>No remarks recorded.</em></span>
+          <% } %>
+        </div>
+      </div>
+    </div>
+
+    <%- include('partials/footer') %>
+
+    <script src="/script.js"></script>
+  </body>
+</html>
