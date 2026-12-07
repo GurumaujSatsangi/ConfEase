@@ -9862,6 +9862,103 @@ app.get("/chair/dashboard/registrations/:id/export", checkChairAuth, conferenceO
   }
 });
 
+// Read-only API for the standalone "Conference Presentation Desk" desktop
+// app (a separate Electron app, not part of this web app) - it has no
+// portal login of its own, so it authenticates with a single shared API
+// key instead of a JWT. Compared with timingSafeEqual, same pattern as
+// csrf.js's timingSafeEqualStrings. Deliberately GET-only and never writes
+// to the database: it exists purely so that app isn't given direct
+// Postgres credentials (which would ship inside a distributed .exe).
+function presentationDeskKeyValid(req) {
+  const expected = process.env.PRESENTATION_DESK_API_KEY;
+  if (!expected) return false; // fail closed if the key isn't configured
+  const submitted = req.get("x-api-key") || "";
+  const expectedBuf = Buffer.from(expected);
+  const submittedBuf = Buffer.from(submitted);
+  if (expectedBuf.length !== submittedBuf.length) {
+    crypto.timingSafeEqual(expectedBuf, expectedBuf); // keep timing constant either way
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, submittedBuf);
+}
+
+function requirePresentationDeskKey(req, res, next) {
+  if (!presentationDeskKeyValid(req)) {
+    return res.status(403).json({ error: "Invalid or missing API key." });
+  }
+  next();
+}
+
+// Lists conferences by title so the desk app's host console can offer a
+// picker instead of requiring a pasted UUID. No other conference detail is
+// exposed.
+app.get("/presentation-desk/api/conferences", requirePresentationDeskKey, async (_req, res) => {
+  try {
+    const result = await pool.query("select conference_id, title from conferences order by title");
+    return res.json({ conferences: result.rows });
+  } catch (err) {
+    console.error("Error listing conferences for presentation desk:", err);
+    return res.status(500).json({ error: "Could not load conferences." });
+  }
+});
+
+// The oral-presentation queue for one conference: only submissions that
+// reached "Submitted Final Camera Ready Paper for Oral Presentation",
+// registered for offline attendance, and have a ppt_link on file - the same
+// three conditions that make a paper presentable in person. Returns only
+// the fields the podium/host screens show; never the author's email (the
+// podium screen can face the audience).
+app.get("/presentation-desk/api/papers/:conferenceId", requirePresentationDeskKey, async (req, res) => {
+  try {
+    const conferenceResult = await pool.query(
+      "select conference_id, title from conferences where conference_id = $1",
+      [req.params.conferenceId]
+    );
+    const conference = conferenceResult.rows[0];
+    if (!conference) return res.status(404).json({ error: "Conference not found." });
+
+    const submissionsResult = await pool.query(
+      `select s.submission_id, s.title, s.primary_author, s.co_authors, s.paper_number, r.ppt_link,
+              t.track_name
+       from submissions s
+       join registration r on r.submission_id = s.submission_id
+       left join conference_tracks t on t.track_id = s.track_id
+       where s.conference_id = $1
+         and s.submission_status = 'Submitted Final Camera Ready Paper for Oral Presentation'
+         and r.mode_of_presentation = 'Offline'
+         and r.ppt_link is not null and r.ppt_link <> ''
+       order by s.paper_number nulls last`,
+      [req.params.conferenceId]
+    );
+
+    const authorEmails = [...new Set(
+      submissionsResult.rows.flatMap((s) => [s.primary_author, ...(s.co_authors || [])]).filter(Boolean)
+    )];
+    const usersResult = authorEmails.length
+      ? await pool.query("select email, name from users where email = ANY($1)", [authorEmails])
+      : { rows: [] };
+    const nameByEmail = Object.fromEntries(usersResult.rows.map((u) => [u.email, u.name]));
+    // Name only - unlike formatNameEmail elsewhere in this file, this never
+    // includes the email address, since the podium screen can be visible
+    // to the whole room.
+    const displayName = (email) => nameByEmail[email] || "Unknown Author";
+
+    const papers = submissionsResult.rows.map((s) => ({
+      id: formatPaperId(s.paper_number) || s.submission_id,
+      title: s.title,
+      primary: displayName(s.primary_author),
+      coauthors: (s.co_authors || []).map(displayName),
+      session: s.track_name || "",
+      pptLink: s.ppt_link,
+    }));
+
+    return res.json({ conference, papers });
+  } catch (err) {
+    console.error("Error loading presentation desk papers:", err);
+    return res.status(500).json({ error: "Could not load papers." });
+  }
+});
+
 // DB-03 (security-audit/COMPLETE_FINDINGS_REGISTER.md): shared by both
 // submission-delete routes below so neither one can drift out of sync with
 // the other on which child tables it cleans up. Must run inside a caller-
