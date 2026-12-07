@@ -2612,7 +2612,7 @@ app.get("/chair/dashboard/rejected-reviews/:id", checkChairAuth, async (req, res
   const submission_id = req.params.id;
   try {
     const submissionResult = await pool.query(
-      "select submission_id, conference_id, title, paper_number, submission_status, remarks from submissions where submission_id = $1",
+      "select submission_id, conference_id, title, paper_number, submission_status, remarks, meta_reviewer_status, meta_reviewer_remarks from submissions where submission_id = $1",
       [submission_id]
     );
     const submission = submissionResult.rows[0];
@@ -3374,24 +3374,42 @@ try {
 
   const submissionIds = authors.rows.map((a) => a.submission_id);
   if (submissionIds.length > 0) {
-    const metaDecisions = await pool.query(
-      "select submission_id, status, remarks from meta_reviewer_decision where submission_id = ANY($1)",
-      [submissionIds]
-    );
-    if (metaDecisions.rows.length > 0) {
+    // The chair's own decision (chair_final_decision, migration 039) wins
+    // over a meta-reviewer's recommendation (meta_reviewer_decision) when
+    // both exist for the same submission - falling back to the
+    // meta-reviewer's recommendation directly only covers a submission the
+    // chair hasn't explicitly decided yet. Either way, a meta-reviewer
+    // recommendation that exists is snapshotted onto
+    // meta_reviewer_status/meta_reviewer_remarks so it stays visible
+    // alongside the chair's actual decision even after this publish clears
+    // both staging tables.
+    const [chairDecisionsResult, metaDecisionsResult] = await Promise.all([
+      pool.query("select submission_id, status, remarks from chair_final_decision where submission_id = ANY($1)", [submissionIds]),
+      pool.query("select submission_id, status, remarks from meta_reviewer_decision where submission_id = ANY($1)", [submissionIds]),
+    ]);
+    const chairDecisionsBySubmission = Object.fromEntries(chairDecisionsResult.rows.map((d) => [d.submission_id, d]));
+    const metaDecisionsBySubmission = Object.fromEntries(metaDecisionsResult.rows.map((d) => [d.submission_id, d]));
+    const decidedSubmissionIds = [...new Set([...Object.keys(chairDecisionsBySubmission), ...Object.keys(metaDecisionsBySubmission)])];
+
+    const resolvedDecisions = decidedSubmissionIds.map((submissionId) => {
+      const chairDecision = chairDecisionsBySubmission[submissionId];
+      const metaDecision = metaDecisionsBySubmission[submissionId];
+      const decision = chairDecision || metaDecision;
+      return { submissionId, status: decision.status, remarks: decision.remarks, metaStatus: metaDecision?.status || null, metaRemarks: metaDecision?.remarks || null };
+    });
+
+    if (resolvedDecisions.length > 0) {
       const metaClient = await pool.connect();
       try {
         await metaClient.query("BEGIN");
-        for (const decision of metaDecisions.rows) {
+        for (const decision of resolvedDecisions) {
           await metaClient.query(
-            "update submissions set submission_status = $1, remarks = $2 where submission_id = $3",
-            [decision.status, decision.remarks, decision.submission_id]
+            "update submissions set submission_status = $1, remarks = $2, meta_reviewer_status = $3, meta_reviewer_remarks = $4 where submission_id = $5",
+            [decision.status, decision.remarks, decision.metaStatus, decision.metaRemarks, decision.submissionId]
           );
         }
-        await metaClient.query(
-          "delete from meta_reviewer_decision where submission_id = ANY($1)",
-          [metaDecisions.rows.map((d) => d.submission_id)]
-        );
+        await metaClient.query("delete from meta_reviewer_decision where submission_id = ANY($1)", [decidedSubmissionIds]);
+        await metaClient.query("delete from chair_final_decision where submission_id = ANY($1)", [decidedSubmissionIds]);
         await metaClient.query("COMMIT");
       } catch (txErr) {
         await metaClient.query("ROLLBACK");
@@ -3399,13 +3417,13 @@ try {
       } finally {
         metaClient.release();
       }
-      for (const decision of metaDecisions.rows) {
-        const author = authors.rows.find((a) => a.submission_id === decision.submission_id);
+      for (const decision of resolvedDecisions) {
+        const author = authors.rows.find((a) => a.submission_id === decision.submissionId);
         if (author) {
           author.submission_status = decision.status;
           author.remarks = decision.remarks;
         }
-        newlyDecidedSubmissionIds.add(decision.submission_id);
+        newlyDecidedSubmissionIds.add(decision.submissionId);
       }
     }
   }
@@ -3477,12 +3495,16 @@ try {
 // The chair's own final decision for one submission - distinct from a
 // meta-reviewer's recommendation (POST /submit-meta-reviewer-decision/:id):
 // the meta-reviewer's call is advisory only, and the chair may agree with
-// it, override it, or decide a submission that never had one at all. Both
-// land in the same meta_reviewer_decision staging table (unique on
-// submission_id) - whichever was saved most recently, chair or
-// meta-reviewer, is what POST /publish/review-results and the
-// per-submission POST /chair/dashboard/publish-submission-decision/:id
-// below actually apply and email.
+// it, override it, or decide a submission that never had one at all. Saved
+// to its own staging table (chair_final_decision, migration 039) rather
+// than meta_reviewer_decision, so the meta-reviewer's original
+// recommendation survives even once the chair overrides it - both get
+// copied onto the submission at publish time (see POST
+// /publish/review-results and POST
+// /chair/dashboard/publish-submission-decision/:id below), the chair's
+// decision into submission_status/remarks, the meta-reviewer's into
+// meta_reviewer_status/meta_reviewer_remarks, so both can be shown
+// side by side afterwards.
 app.post("/chair/dashboard/submit-final-decision/:id", checkChairAuth, async (req, res) => {
   const submission_id = req.params.id;
   try {
@@ -3511,7 +3533,7 @@ app.post("/chair/dashboard/submit-final-decision/:id", checkChairAuth, async (re
     }
 
     await pool.query(
-      "insert into meta_reviewer_decision (submission_id, status, remarks) values($1,$2,$3) on conflict (submission_id) do update set status = excluded.status, remarks = excluded.remarks",
+      "insert into chair_final_decision (submission_id, status, remarks) values($1,$2,$3) on conflict (submission_id) do update set status = excluded.status, remarks = excluded.remarks",
       [submission_id, status, remarks]
     );
 
@@ -3541,26 +3563,33 @@ app.post("/chair/dashboard/publish-submission-decision/:id", checkChairAuth, asy
       return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
     }
 
-    const decisionResult = await pool.query(
-      "select status, remarks from meta_reviewer_decision where submission_id = $1",
-      [submission_id]
-    );
-    const decision = decisionResult.rows[0];
+    const [chairDecisionResult, metaDecisionResult] = await Promise.all([
+      pool.query("select status, remarks from chair_final_decision where submission_id = $1", [submission_id]),
+      pool.query("select status, remarks from meta_reviewer_decision where submission_id = $1", [submission_id]),
+    ]);
+    // The chair's own decision wins if one was submitted; falling back to
+    // the meta-reviewer's recommendation directly only covers a submission
+    // the chair hasn't explicitly decided yet (older conferences that
+    // predate the chair-decision step, or one simply not gotten to yet).
+    const chairDecision = chairDecisionResult.rows[0];
+    const metaDecision = metaDecisionResult.rows[0];
+    const decision = chairDecision || metaDecision;
     if (!decision) {
       return res.redirect(`/chair/dashboard/view-submissions/${submission.conference_id}?message=` + encodeURIComponent("This paper doesn't have a final decision submitted yet."));
     }
 
     // Same all-or-nothing transaction as /publish/review-results (DB-06,
     // security-audit/COMPLETE_FINDINGS_REGISTER.md) - applying the decision
-    // and clearing the staging row must not be allowed to split apart.
+    // and clearing the staging rows must not be allowed to split apart.
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
       await client.query(
-        "update submissions set submission_status = $1, remarks = $2 where submission_id = $3",
-        [decision.status, decision.remarks, submission_id]
+        "update submissions set submission_status = $1, remarks = $2, meta_reviewer_status = $3, meta_reviewer_remarks = $4 where submission_id = $5",
+        [decision.status, decision.remarks, metaDecision?.status || null, metaDecision?.remarks || null, submission_id]
       );
       await client.query("delete from meta_reviewer_decision where submission_id = $1", [submission_id]);
+      await client.query("delete from chair_final_decision where submission_id = $1", [submission_id]);
       await client.query("COMMIT");
     } catch (txErr) {
       await client.query("ROLLBACK");
@@ -7313,6 +7342,7 @@ app.post("/chair/dashboard/delete-conference/:id", checkChairAuth,async (req, re
     if (submissionIds.length > 0) {
       await conferenceClient.query(`DELETE FROM revised_submissions WHERE submission_id = ANY($1);`, [submissionIds]);
       await conferenceClient.query(`DELETE FROM meta_reviewer_decision WHERE submission_id = ANY($1);`, [submissionIds]);
+      await conferenceClient.query(`DELETE FROM chair_final_decision WHERE submission_id = ANY($1);`, [submissionIds]);
       await conferenceClient.query(`DELETE FROM desk_review WHERE paper_id = ANY($1);`, [submissionIds]);
     }
     // DBA-003 (security-audit): reviewers_assigned_papers was added later
@@ -9780,9 +9810,10 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
     let deskReviewBySubmission = {};
     let revisedReviewsBySubmission = {};
     let pendingMetaBySubmission = {};
+    let pendingChairBySubmission = {};
 
     if (allSubmissionIds.length > 0) {
-      const [deskReviewResult, revisedReviewsResult, pendingMetaResult] = await Promise.all([
+      const [deskReviewResult, revisedReviewsResult, pendingMetaResult, pendingChairResult] = await Promise.all([
         pool.query(
           `SELECT paper_id AS submission_id, decision, remarks FROM desk_review WHERE paper_id = ANY($1);`,
           [allSubmissionIds]
@@ -9798,6 +9829,10 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
           `SELECT submission_id, status, remarks FROM meta_reviewer_decision WHERE submission_id = ANY($1);`,
           [allSubmissionIds]
         ),
+        pool.query(
+          `SELECT submission_id, status, remarks FROM chair_final_decision WHERE submission_id = ANY($1);`,
+          [allSubmissionIds]
+        ),
       ]);
 
       deskReviewResult.rows.forEach((d) => (deskReviewBySubmission[d.submission_id] = d));
@@ -9811,41 +9846,71 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
         });
       });
       pendingMetaResult.rows.forEach((d) => (pendingMetaBySubmission[d.submission_id] = d));
+      pendingChairResult.rows.forEach((d) => (pendingChairBySubmission[d.submission_id] = d));
     }
 
     for (const s of submissionsWithTracks) {
       s.deskReview = deskReviewBySubmission[s.submission_id] || null;
       s.revisedReviews = revisedReviewsBySubmission[s.submission_id] || [];
-      s.journey = buildSubmissionJourney(s.submission_status, !!pendingMetaBySubmission[s.submission_id]);
 
-      // The meta-reviewer's decision lives in one of two places depending on
-      // whether /publish/review-results has run yet for it: still in
-      // meta_reviewer_decision (unpublished - the chair-only, not-yet-
-      // visible-to-the-author case this modal exists for) or already copied
-      // onto submissions.status/remarks (published). Prefer the unpublished
-      // one when both would otherwise apply, since a later publish always
-      // overwrites submissions.remarks with whatever meta_reviewer_decision
-      // currently holds - so that row, while it still exists, is the
-      // up-to-date value.
       const pendingMeta = pendingMetaBySubmission[s.submission_id];
+      const pendingChair = pendingChairBySubmission[s.submission_id];
+      s.journey = buildSubmissionJourney(s.submission_status, !!(pendingMeta || pendingChair));
+
+      // Meta-Reviewer Recommendation table: shown independently of the
+      // chair's own decision below, whether it's still sitting unpublished
+      // in meta_reviewer_decision or was already snapshotted onto
+      // submissions.meta_reviewer_status/meta_reviewer_remarks by an
+      // earlier publish (migration 039 - kept distinct from the chair's
+      // decision precisely so overriding it doesn't erase it).
       if (pendingMeta) {
         s.metaDecisionLabel = decisionLabelForStatus(pendingMeta.status);
-        s.remarks = pendingMeta.remarks;
+        s.metaRemarks = pendingMeta.remarks;
         s.metaDecisionPublished = false;
+      } else if (s.meta_reviewer_status) {
+        s.metaDecisionLabel = decisionLabelForStatus(s.meta_reviewer_status);
+        s.metaRemarks = s.meta_reviewer_remarks;
+        s.metaDecisionPublished = true;
       } else {
-        s.metaDecisionLabel = decisionLabelForStatus(s.submission_status);
-        s.metaDecisionPublished = !!s.remarks;
+        s.metaDecisionLabel = null;
+        s.metaRemarks = null;
+        s.metaDecisionPublished = false;
       }
 
-      // Drives both the "Submit Final Decision" form's prefill (whatever is
-      // sitting in meta_reviewer_decision right now - a meta-reviewer's
-      // recommendation, or the chair's own previously-saved final decision,
-      // whichever was saved most recently) and the "Publish Results for
-      // This Submission" button in the Actions column, which only makes
-      // sense to show once there's actually a decision waiting to publish.
-      s.hasPendingDecision = !!pendingMeta;
-      s.pendingDecisionStatus = pendingMeta ? pendingMeta.status : null;
-      s.pendingDecisionRemarks = pendingMeta ? pendingMeta.remarks : null;
+      // Chair's Final Decision table: what actually becomes (or already
+      // is) the author's decision email and dashboard status. Prefer the
+      // chair's own pending decision (chair_final_decision); once
+      // published (no staging row left for either table), submissions.
+      // submission_status/remarks hold it - decisionLabelForStatus maps
+      // status back since it keeps moving on past the decision itself
+      // (camera-ready submitted, poster scored, ...). Nothing to show yet
+      // if the chair hasn't decided and nothing has been published.
+      if (pendingChair) {
+        s.chairDecisionLabel = decisionLabelForStatus(pendingChair.status);
+        s.chairRemarks = pendingChair.remarks;
+        s.chairDecisionPublished = false;
+      } else if (!pendingMeta && s.remarks) {
+        s.chairDecisionLabel = decisionLabelForStatus(s.submission_status);
+        s.chairRemarks = s.remarks;
+        s.chairDecisionPublished = true;
+      } else {
+        s.chairDecisionLabel = null;
+        s.chairRemarks = null;
+        s.chairDecisionPublished = false;
+      }
+
+      // Drives both the "Submit Final Decision" form's prefill (the
+      // chair's own previously-saved decision if there is one, else the
+      // meta-reviewer's recommendation as a convenient starting point) and
+      // the "Publish Results for This Submission" button, which should
+      // appear whenever there's anything waiting to publish - the chair's
+      // own decision, or (if the chair hasn't acted yet) the
+      // meta-reviewer's recommendation alone, matching what POST
+      // /chair/dashboard/publish-submission-decision/:id itself applies.
+      s.hasPendingDecision = !!(pendingChair || pendingMeta);
+      const prefillDecision = pendingChair || pendingMeta;
+      s.pendingDecisionStatus = prefillDecision ? prefillDecision.status : null;
+      s.pendingDecisionRemarks = prefillDecision ? prefillDecision.remarks : null;
     }
 
     const uniqueStatuses = [...new Set(submissions.map(sub => sub.submission_status))];
@@ -10171,6 +10236,7 @@ async function deleteSubmissionCascade(client, submissionId) {
   await client.query("DELETE FROM registration WHERE submission_id = $1", [submissionId]);
   await client.query("DELETE FROM certificates WHERE submission_id = $1", [submissionId]);
   await client.query("DELETE FROM meta_reviewer_decision WHERE submission_id = $1", [submissionId]);
+  await client.query("DELETE FROM chair_final_decision WHERE submission_id = $1", [submissionId]);
   await client.query("DELETE FROM poster_presentation_scores WHERE submission_id = $1", [submissionId]);
   await client.query("DELETE FROM desk_review WHERE paper_id = $1", [submissionId]);
   // DBA-003 (security-audit): reviewers_assigned_papers (migrations

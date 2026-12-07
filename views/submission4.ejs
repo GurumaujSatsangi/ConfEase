@@ -269,7 +269,21 @@
 
     
 
-        <h5 >Final Chair Feedback:</h5>
+        <% if (submission.meta_reviewer_status) { %>
+          <h5>Meta-Reviewer Recommendation:</h5>
+          <table class="table">
+            <tr>
+              <th>Recommendation</th>
+              <th>Remarks</th>
+            </tr>
+            <tr>
+              <td><%= submission.meta_reviewer_status %></td>
+              <td><%= submission.meta_reviewer_remarks %></td>
+            </tr>
+          </table>
+        <% } %>
+
+        <h5>Final Chair Decision:</h5>
 
         <table class="table">
           <tr>

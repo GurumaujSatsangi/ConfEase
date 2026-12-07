@@ -147,8 +147,8 @@ test("view-submissions: a decided, published submission shows its peer review an
   assert.match(reviewModalHtml, /journey-step current">[\s\S]*?Decision Published</, "a decided-but-not-yet-FCRP submission's current stage must be Decision Published");
   assert.match(reviewModalHtml, />Peer Review</, "the peer review table must be shown once published");
   assert.match(reviewModalHtml, /Well written\./, "the reviewer's remarks must appear");
-  assert.match(reviewModalHtml, />\s*Meta-Reviewer Decision/, "the meta-reviewer's final decision must be shown once published");
-  assert.match(reviewModalHtml, /Strong paper, accept\./, "the meta-reviewer's remarks must appear");
+  assert.match(reviewModalHtml, />\s*Chair's Final Decision/, "the chair's final decision must be shown once published");
+  assert.match(reviewModalHtml, /Strong paper, accept\./, "the decision's remarks must appear");
 });
 
 test("view-submissions: once the final paper is submitted, the journey's last stage reads as done (not still in progress), and the decision shown is the original decision, not the drifted current status", async () => {
@@ -173,7 +173,7 @@ test("view-submissions: once the final paper is submitted, the journey's last st
   assert.match(
     reviewModalHtml,
     /Accepted for Oral Presentation<\/td>\s*<td>Great revision, accept\./,
-    "the Meta-Reviewer Decision table must show the original decision (Accepted for Oral Presentation), not the submission's current status (Submitted Final Camera Ready Paper for Oral Presentation)"
+    "the Chair's Final Decision table must show the original decision (Accepted for Oral Presentation), not the submission's current status (Submitted Final Camera Ready Paper for Oral Presentation)"
   );
 });
 

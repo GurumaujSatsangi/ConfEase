@@ -88,7 +88,7 @@ test("the chair sees the reviewer's score/remarks and the meta-reviewer's unpubl
 
   assert.match(modalHtml, />Peer Review</, "the peer review table must be shown before publication");
   assert.match(modalHtml, /URV_SECRET_REVIEWER_REMARKS/, "the reviewer's remarks must be visible to the chair pre-publish");
-  assert.match(modalHtml, />\s*Meta-Reviewer Decision/);
+  assert.match(modalHtml, />\s*Meta-Reviewer Recommendation/);
   assert.match(modalHtml, /URV_SECRET_META_REMARKS/, "the meta-reviewer's remarks must be visible to the chair pre-publish");
   assert.match(modalHtml, /Pending Publication/, "an unpublished meta-reviewer decision must be flagged as such to the chair");
 });

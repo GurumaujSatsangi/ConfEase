@@ -96,6 +96,20 @@
         </div>
       <% } %>
 
+      <% if (submission.meta_reviewer_status) { %>
+        <div class="mt-4">
+          <h5>Meta-Reviewer Recommendation</h5>
+          <div class="p-3 bg-light rounded">
+            <p class="mb-2"><strong>Recommendation:</strong> <%= submission.meta_reviewer_status %></p>
+            <% if (submission.meta_reviewer_remarks) { %>
+              <%- sanitizeDescription(submission.meta_reviewer_remarks) %>
+            <% } else { %>
+              <span class="text-muted"><em>No remarks recorded.</em></span>
+            <% } %>
+          </div>
+        </div>
+      <% } %>
+
       <div class="mt-4 mb-4">
         <h5>Final Chair Decision</h5>
         <div class="p-3 bg-light rounded">

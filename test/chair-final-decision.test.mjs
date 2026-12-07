@@ -1,12 +1,20 @@
 // Regression tests for the chair's own final decision on a submission -
-// distinct from (and overriding) a meta-reviewer's recommendation:
+// distinct from (and kept alongside) a meta-reviewer's recommendation:
 //
 // - POST /chair/dashboard/submit-final-decision/:id stages the chair's
-//   decision in meta_reviewer_decision (same slot a meta-reviewer's
-//   recommendation uses), respecting the Track's allowed-decisions setting.
-// - POST /chair/dashboard/publish-submission-decision/:id applies and
-//   emails just that one submission's staged decision, without requiring
-//   every other submission in the conference to be decided first.
+//   decision in its own table (chair_final_decision, migration 039 -
+//   separate from meta_reviewer_decision, so a meta-reviewer's
+//   recommendation is never silently overwritten), respecting the Track's
+//   allowed-decisions setting.
+// - Publishing (either POST /publish/review-results or the per-submission
+//   POST /chair/dashboard/publish-submission-decision/:id) applies the
+//   chair's decision to submission_status/remarks and snapshots whatever
+//   meta-reviewer recommendation existed onto
+//   meta_reviewer_status/meta_reviewer_remarks, so both remain visible
+//   afterwards even though they can differ.
+// - POST /chair/dashboard/publish-submission-decision/:id emails just that
+//   one submission's staged decision, without requiring every other
+//   submission in the conference to be decided first.
 // - GET /chair/dashboard/rejected-reviews/:id is a read-only reviews page
 //   available only once a submission is actually Rejected.
 
@@ -42,7 +50,7 @@ const post = (path, token, body = {}) =>
 const loc = (res) => decodeURIComponent(res.headers.get("location") || "");
 
 let conferenceId, groupId, trackId;
-let submissionId, rejectedSubmissionId;
+let submissionId, overrideSubmissionId, rejectedSubmissionId;
 
 before(async () => {
   await pool.query("insert into users (name, email, password) values ($1,$2,'x') on conflict (email) do nothing", ["CFD Author", authorEmail]);
@@ -71,6 +79,12 @@ before(async () => {
   );
   submissionId = sub.rows[0].submission_id;
 
+  const overrideSub = await pool.query(
+    "insert into submissions (conference_id, primary_author, title, paper_code, paper_number, submission_status, track_id) values ($1,$2,'CFD Override Paper','CFD03',703,'DESK ACCEPT',$3) returning submission_id",
+    [conferenceId, authorEmail, trackId]
+  );
+  overrideSubmissionId = overrideSub.rows[0].submission_id;
+
   const rejectedSub = await pool.query(
     "insert into submissions (conference_id, primary_author, title, paper_code, paper_number, submission_status, track_id, remarks) values ($1,$2,'CFD Rejected Paper','CFD02',702,'Rejected',$3,'Not novel enough.') returning submission_id",
     [conferenceId, authorEmail, trackId]
@@ -85,6 +99,7 @@ before(async () => {
 after(async () => {
   if (conferenceId) {
     await pool.query("delete from meta_reviewer_decision where submission_id in (select submission_id from submissions where conference_id = $1)", [conferenceId]);
+    await pool.query("delete from chair_final_decision where submission_id in (select submission_id from submissions where conference_id = $1)", [conferenceId]);
     await pool.query("delete from peer_review where submission_id in (select submission_id from submissions where conference_id = $1)", [conferenceId]);
     await pool.query("delete from submissions where conference_id = $1", [conferenceId]);
     await pool.query("delete from conference_tracks where conference_id = $1", [conferenceId]);
@@ -104,11 +119,11 @@ test("POST /chair/dashboard/submit-final-decision/:id rejects a decision this Tr
   assert.equal(res.status, 302);
   assert.match(loc(res), /That decision is not available for this submission's Track/);
 
-  const row = await pool.query("select 1 from meta_reviewer_decision where submission_id = $1", [submissionId]);
+  const row = await pool.query("select 1 from chair_final_decision where submission_id = $1", [submissionId]);
   assert.equal(row.rows.length, 0);
 });
 
-test("POST /chair/dashboard/submit-final-decision/:id stages an allowed decision, not yet applied to submission_status", async () => {
+test("POST /chair/dashboard/submit-final-decision/:id stages an allowed decision in its own table, not yet applied to submission_status", async () => {
   const res = await post(`/chair/dashboard/submit-final-decision/${submissionId}`, chairToken, {
     status: "Accepted for Oral Presentation",
     remarks: "Strong paper, accepted for oral.",
@@ -116,7 +131,7 @@ test("POST /chair/dashboard/submit-final-decision/:id stages an allowed decision
   assert.equal(res.status, 302);
   assert.match(loc(res), /Final decision saved/);
 
-  const staged = await pool.query("select status, remarks from meta_reviewer_decision where submission_id = $1", [submissionId]);
+  const staged = await pool.query("select status, remarks from chair_final_decision where submission_id = $1", [submissionId]);
   assert.equal(staged.rows[0].status, "Accepted for Oral Presentation");
 
   const sub = await pool.query("select submission_status from submissions where submission_id = $1", [submissionId]);
@@ -138,7 +153,7 @@ test("POST /chair/dashboard/publish-submission-decision/:id with nothing staged 
   assert.match(loc(res), /doesn't have a final decision submitted yet/);
 });
 
-test("POST /chair/dashboard/publish-submission-decision/:id applies the staged decision and clears it, independent of other submissions", async () => {
+test("POST /chair/dashboard/publish-submission-decision/:id applies the chair's decision and clears it, independent of other submissions", async () => {
   const res = await post(`/chair/dashboard/publish-submission-decision/${submissionId}`, chairToken);
   assert.equal(res.status, 302);
   assert.match(loc(res), /Results published for this paper/);
@@ -147,8 +162,37 @@ test("POST /chair/dashboard/publish-submission-decision/:id applies the staged d
   assert.equal(sub.rows[0].submission_status, "Accepted for Oral Presentation");
   assert.equal(sub.rows[0].remarks, "Strong paper, accepted for oral.");
 
-  const staged = await pool.query("select 1 from meta_reviewer_decision where submission_id = $1", [submissionId]);
+  const staged = await pool.query("select 1 from chair_final_decision where submission_id = $1", [submissionId]);
   assert.equal(staged.rows.length, 0, "the staged decision must be cleared once published");
+});
+
+test("publishing snapshots the meta-reviewer's recommendation separately from the chair's overriding decision", async () => {
+  await pool.query(
+    "insert into meta_reviewer_decision (submission_id, status, remarks) values ($1,$2,$3)",
+    [overrideSubmissionId, "Accepted for Oral Presentation", "Meta-reviewer: looks ready for oral."]
+  );
+  await post(`/chair/dashboard/submit-final-decision/${overrideSubmissionId}`, chairToken, {
+    status: "Revision Required",
+    remarks: "Chair: needs another pass on methodology first.",
+  });
+
+  const res = await post(`/chair/dashboard/publish-submission-decision/${overrideSubmissionId}`, chairToken);
+  assert.equal(res.status, 302);
+  assert.match(loc(res), /Results published for this paper/);
+
+  const sub = await pool.query(
+    "select submission_status, remarks, meta_reviewer_status, meta_reviewer_remarks from submissions where submission_id = $1",
+    [overrideSubmissionId]
+  );
+  assert.equal(sub.rows[0].submission_status, "Revision Required", "the chair's decision wins");
+  assert.equal(sub.rows[0].remarks, "Chair: needs another pass on methodology first.");
+  assert.equal(sub.rows[0].meta_reviewer_status, "Accepted for Oral Presentation", "the meta-reviewer's original recommendation must survive, unmodified");
+  assert.equal(sub.rows[0].meta_reviewer_remarks, "Meta-reviewer: looks ready for oral.");
+
+  const stagedMeta = await pool.query("select 1 from meta_reviewer_decision where submission_id = $1", [overrideSubmissionId]);
+  const stagedChair = await pool.query("select 1 from chair_final_decision where submission_id = $1", [overrideSubmissionId]);
+  assert.equal(stagedMeta.rows.length, 0);
+  assert.equal(stagedChair.rows.length, 0);
 });
 
 test("GET /chair/dashboard/rejected-reviews/:id 404s (redirects) for a submission that isn't Rejected", async () => {
