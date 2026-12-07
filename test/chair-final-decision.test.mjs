@@ -100,6 +100,7 @@ after(async () => {
   if (conferenceId) {
     await pool.query("delete from meta_reviewer_decision where submission_id in (select submission_id from submissions where conference_id = $1)", [conferenceId]);
     await pool.query("delete from chair_final_decision where submission_id in (select submission_id from submissions where conference_id = $1)", [conferenceId]);
+    await pool.query("delete from submission_decision_history where submission_id in (select submission_id from submissions where conference_id = $1)", [conferenceId]);
     await pool.query("delete from peer_review where submission_id in (select submission_id from submissions where conference_id = $1)", [conferenceId]);
     await pool.query("delete from submissions where conference_id = $1", [conferenceId]);
     await pool.query("delete from conference_tracks where conference_id = $1", [conferenceId]);
@@ -193,6 +194,47 @@ test("publishing snapshots the meta-reviewer's recommendation separately from th
   const stagedChair = await pool.query("select 1 from chair_final_decision where submission_id = $1", [overrideSubmissionId]);
   assert.equal(stagedMeta.rows.length, 0);
   assert.equal(stagedChair.rows.length, 0);
+});
+
+test("a second published round for the same submission appends to its decision history instead of overwriting round 1", async () => {
+  // submissionId was already published once above ("Accepted for Oral
+  // Presentation" / "Strong paper, accepted for oral.", no meta-reviewer
+  // decision that round). Simulate a revision cycle: a new meta-reviewer
+  // recommendation plus a new chair decision, then publish again.
+  await pool.query(
+    "insert into meta_reviewer_decision (submission_id, status, remarks) values ($1,$2,$3)",
+    [submissionId, "Accepted for Oral Presentation", "Meta round2: ready for oral."]
+  );
+  await post(`/chair/dashboard/submit-final-decision/${submissionId}`, chairToken, {
+    status: "Accepted for Oral Presentation",
+    remarks: "Chair round2: revision addressed concerns.",
+  });
+  const res = await post(`/chair/dashboard/publish-submission-decision/${submissionId}`, chairToken);
+  assert.equal(res.status, 302);
+  assert.match(loc(res), /Results published for this paper/);
+
+  const history = await pool.query(
+    "select meta_reviewer_status, meta_reviewer_remarks, chair_status, chair_remarks from submission_decision_history where submission_id = $1 order by decided_at asc",
+    [submissionId]
+  );
+  assert.equal(history.rows.length, 2, "both rounds must be recorded, not just the latest");
+  assert.equal(history.rows[0].chair_status, "Accepted for Oral Presentation");
+  assert.equal(history.rows[0].chair_remarks, "Strong paper, accepted for oral.");
+  assert.equal(history.rows[0].meta_reviewer_status, null, "round 1 had no meta-reviewer decision");
+  assert.equal(history.rows[1].chair_remarks, "Chair round2: revision addressed concerns.");
+  assert.equal(history.rows[1].meta_reviewer_remarks, "Meta round2: ready for oral.");
+
+  const html = await (await get(`/chair/dashboard/view-submissions/${conferenceId}`, chairToken)).text();
+  const startMarker = `id="reviewModal-${submissionId}"`;
+  const start = html.indexOf(startMarker);
+  const nextModalId = html.indexOf("Modal-", start + startMarker.length);
+  const modalHtml = html.slice(start, html.lastIndexOf("<div", nextModalId));
+
+  assert.match(modalHtml, />Round 1</, "round 1 must still be shown");
+  assert.match(modalHtml, />Round 2</, "round 2 must be shown alongside it");
+  assert.match(modalHtml, /Strong paper, accepted for oral\./, "round 1's chair remarks must still be visible");
+  assert.match(modalHtml, /Chair round2: revision addressed concerns\./, "round 2's chair remarks must be visible");
+  assert.match(modalHtml, /Meta round2: ready for oral\./, "round 2's meta-reviewer remarks must be visible");
 });
 
 test("GET /chair/dashboard/rejected-reviews/:id 404s (redirects) for a submission that isn't Rejected", async () => {

@@ -3407,6 +3407,16 @@ try {
             "update submissions set submission_status = $1, remarks = $2, meta_reviewer_status = $3, meta_reviewer_remarks = $4 where submission_id = $5",
             [decision.status, decision.remarks, decision.metaStatus, decision.metaRemarks, decision.submissionId]
           );
+          // Appends this round to the submission's permanent decision
+          // history (migration 040) - unlike the columns just updated
+          // above, this is never overwritten, so an earlier round's
+          // decision (e.g. "Revision Required") stays visible on the
+          // Review Details modal even after a later round decides
+          // something else.
+          await metaClient.query(
+            "insert into submission_decision_history (submission_id, meta_reviewer_status, meta_reviewer_remarks, chair_status, chair_remarks) values ($1,$2,$3,$4,$5)",
+            [decision.submissionId, decision.metaStatus, decision.metaRemarks, decision.status, decision.remarks]
+          );
         }
         await metaClient.query("delete from meta_reviewer_decision where submission_id = ANY($1)", [decidedSubmissionIds]);
         await metaClient.query("delete from chair_final_decision where submission_id = ANY($1)", [decidedSubmissionIds]);
@@ -3587,6 +3597,13 @@ app.post("/chair/dashboard/publish-submission-decision/:id", checkChairAuth, asy
       await client.query(
         "update submissions set submission_status = $1, remarks = $2, meta_reviewer_status = $3, meta_reviewer_remarks = $4 where submission_id = $5",
         [decision.status, decision.remarks, metaDecision?.status || null, metaDecision?.remarks || null, submission_id]
+      );
+      // Appends this round to the submission's permanent decision history
+      // (migration 040) - see the matching comment in POST
+      // /publish/review-results.
+      await client.query(
+        "insert into submission_decision_history (submission_id, meta_reviewer_status, meta_reviewer_remarks, chair_status, chair_remarks) values ($1,$2,$3,$4,$5)",
+        [submission_id, metaDecision?.status || null, metaDecision?.remarks || null, decision.status, decision.remarks]
       );
       await client.query("delete from meta_reviewer_decision where submission_id = $1", [submission_id]);
       await client.query("delete from chair_final_decision where submission_id = $1", [submission_id]);
@@ -7343,6 +7360,7 @@ app.post("/chair/dashboard/delete-conference/:id", checkChairAuth,async (req, re
       await conferenceClient.query(`DELETE FROM revised_submissions WHERE submission_id = ANY($1);`, [submissionIds]);
       await conferenceClient.query(`DELETE FROM meta_reviewer_decision WHERE submission_id = ANY($1);`, [submissionIds]);
       await conferenceClient.query(`DELETE FROM chair_final_decision WHERE submission_id = ANY($1);`, [submissionIds]);
+      await conferenceClient.query(`DELETE FROM submission_decision_history WHERE submission_id = ANY($1);`, [submissionIds]);
       await conferenceClient.query(`DELETE FROM desk_review WHERE paper_id = ANY($1);`, [submissionIds]);
     }
     // DBA-003 (security-audit): reviewers_assigned_papers was added later
@@ -9811,9 +9829,10 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
     let revisedReviewsBySubmission = {};
     let pendingMetaBySubmission = {};
     let pendingChairBySubmission = {};
+    let decisionHistoryBySubmission = {};
 
     if (allSubmissionIds.length > 0) {
-      const [deskReviewResult, revisedReviewsResult, pendingMetaResult, pendingChairResult] = await Promise.all([
+      const [deskReviewResult, revisedReviewsResult, pendingMetaResult, pendingChairResult, decisionHistoryResult] = await Promise.all([
         pool.query(
           `SELECT paper_id AS submission_id, decision, remarks FROM desk_review WHERE paper_id = ANY($1);`,
           [allSubmissionIds]
@@ -9833,6 +9852,14 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
           `SELECT submission_id, status, remarks FROM chair_final_decision WHERE submission_id = ANY($1);`,
           [allSubmissionIds]
         ),
+        // Every past published round for this submission (migration 040) -
+        // ordered oldest-first so "Round 1", "Round 2", etc. below just
+        // follow array order.
+        pool.query(
+          `SELECT submission_id, meta_reviewer_status, meta_reviewer_remarks, chair_status, chair_remarks, decided_at
+           FROM submission_decision_history WHERE submission_id = ANY($1) ORDER BY decided_at ASC;`,
+          [allSubmissionIds]
+        ),
       ]);
 
       deskReviewResult.rows.forEach((d) => (deskReviewBySubmission[d.submission_id] = d));
@@ -9847,6 +9874,10 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
       });
       pendingMetaResult.rows.forEach((d) => (pendingMetaBySubmission[d.submission_id] = d));
       pendingChairResult.rows.forEach((d) => (pendingChairBySubmission[d.submission_id] = d));
+      decisionHistoryResult.rows.forEach((h) => {
+        if (!decisionHistoryBySubmission[h.submission_id]) decisionHistoryBySubmission[h.submission_id] = [];
+        decisionHistoryBySubmission[h.submission_id].push(h);
+      });
     }
 
     for (const s of submissionsWithTracks) {
@@ -9857,47 +9888,27 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
       const pendingChair = pendingChairBySubmission[s.submission_id];
       s.journey = buildSubmissionJourney(s.submission_status, !!(pendingMeta || pendingChair));
 
-      // Meta-Reviewer Recommendation table: shown independently of the
-      // chair's own decision below, whether it's still sitting unpublished
-      // in meta_reviewer_decision or was already snapshotted onto
-      // submissions.meta_reviewer_status/meta_reviewer_remarks by an
-      // earlier publish (migration 039 - kept distinct from the chair's
-      // decision precisely so overriding it doesn't erase it).
-      if (pendingMeta) {
-        s.metaDecisionLabel = decisionLabelForStatus(pendingMeta.status);
-        s.metaRemarks = pendingMeta.remarks;
-        s.metaDecisionPublished = false;
-      } else if (s.meta_reviewer_status) {
-        s.metaDecisionLabel = decisionLabelForStatus(s.meta_reviewer_status);
-        s.metaRemarks = s.meta_reviewer_remarks;
-        s.metaDecisionPublished = true;
-      } else {
-        s.metaDecisionLabel = null;
-        s.metaRemarks = null;
-        s.metaDecisionPublished = false;
-      }
+      // Every already-published round for this submission, oldest first -
+      // "Round 1", "Round 2", etc. on the modal, each with its own
+      // meta-reviewer recommendation AND the chair's own decision for that
+      // round, exactly as they stood when that round was published (never
+      // overwritten by a later round - see migration 040).
+      s.decisionHistory = (decisionHistoryBySubmission[s.submission_id] || []).map((h, i) => ({
+        round: i + 1,
+        metaLabel: h.meta_reviewer_status ? decisionLabelForStatus(h.meta_reviewer_status) : null,
+        metaRemarks: h.meta_reviewer_remarks,
+        chairLabel: h.chair_status ? decisionLabelForStatus(h.chair_status) : null,
+        chairRemarks: h.chair_remarks,
+      }));
 
-      // Chair's Final Decision table: what actually becomes (or already
-      // is) the author's decision email and dashboard status. Prefer the
-      // chair's own pending decision (chair_final_decision); once
-      // published (no staging row left for either table), submissions.
-      // submission_status/remarks hold it - decisionLabelForStatus maps
-      // status back since it keeps moving on past the decision itself
-      // (camera-ready submitted, poster scored, ...). Nothing to show yet
-      // if the chair hasn't decided and nothing has been published.
-      if (pendingChair) {
-        s.chairDecisionLabel = decisionLabelForStatus(pendingChair.status);
-        s.chairRemarks = pendingChair.remarks;
-        s.chairDecisionPublished = false;
-      } else if (!pendingMeta && s.remarks) {
-        s.chairDecisionLabel = decisionLabelForStatus(s.submission_status);
-        s.chairRemarks = s.remarks;
-        s.chairDecisionPublished = true;
-      } else {
-        s.chairDecisionLabel = null;
-        s.chairRemarks = null;
-        s.chairDecisionPublished = false;
-      }
+      // The CURRENT, not-yet-published round in progress (if any) - a new
+      // meta-reviewer recommendation and/or the chair's own not-yet-
+      // published decision. Once published this becomes another entry in
+      // decisionHistory above instead.
+      s.metaDecisionLabel = pendingMeta ? decisionLabelForStatus(pendingMeta.status) : null;
+      s.metaRemarks = pendingMeta ? pendingMeta.remarks : null;
+      s.chairDecisionLabel = pendingChair ? decisionLabelForStatus(pendingChair.status) : null;
+      s.chairRemarks = pendingChair ? pendingChair.remarks : null;
 
       // Drives both the "Submit Final Decision" form's prefill (the
       // chair's own previously-saved decision if there is one, else the
@@ -9911,6 +9922,14 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
       const prefillDecision = pendingChair || pendingMeta;
       s.pendingDecisionStatus = prefillDecision ? prefillDecision.status : null;
       s.pendingDecisionRemarks = prefillDecision ? prefillDecision.remarks : null;
+
+      // The form stays available for a brand new submission (no round
+      // published yet, so the chair may decide before the meta-reviewer
+      // even has) and whenever a new round is actively in progress; once a
+      // round is fully published with nothing new pending, it's hidden
+      // until a new round starts (a revision cycle producing a fresh
+      // meta-reviewer recommendation, or the chair choosing to re-decide).
+      s.canSubmitFinalDecision = s.hasPendingDecision || s.decisionHistory.length === 0;
     }
 
     const uniqueStatuses = [...new Set(submissions.map(sub => sub.submission_status))];
@@ -10237,6 +10256,7 @@ async function deleteSubmissionCascade(client, submissionId) {
   await client.query("DELETE FROM certificates WHERE submission_id = $1", [submissionId]);
   await client.query("DELETE FROM meta_reviewer_decision WHERE submission_id = $1", [submissionId]);
   await client.query("DELETE FROM chair_final_decision WHERE submission_id = $1", [submissionId]);
+  await client.query("DELETE FROM submission_decision_history WHERE submission_id = $1", [submissionId]);
   await client.query("DELETE FROM poster_presentation_scores WHERE submission_id = $1", [submissionId]);
   await client.query("DELETE FROM desk_review WHERE paper_id = $1", [submissionId]);
   // DBA-003 (security-audit): reviewers_assigned_papers (migrations

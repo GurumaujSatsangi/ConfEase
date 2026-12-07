@@ -407,12 +407,44 @@
                         </div>
                       <% } %>
 
+                      <% if (submission.decisionHistory && submission.decisionHistory.length > 0) { %>
+                        <% submission.decisionHistory.forEach(function(h) { %>
+                          <h6 class="mt-3">Round <%= h.round %></h6>
+                          <% if (h.metaLabel) { %>
+                            <h6 class="small text-muted mb-1">Meta-Reviewer Recommendation</h6>
+                            <div class="table-responsive mb-3">
+                              <table class="table table-sm table-bordered align-middle">
+                                <thead class="table-light"><tr><th style="width:30%;">Decision</th><th>Remarks</th></tr></thead>
+                                <tbody>
+                                  <tr>
+                                    <td><%= h.metaLabel %></td>
+                                    <td><%- sanitizeDescription(h.metaRemarks) %></td>
+                                  </tr>
+                                </tbody>
+                              </table>
+                            </div>
+                          <% } %>
+                          <% if (h.chairLabel) { %>
+                            <h6 class="small text-muted mb-1">Chair's Final Decision</h6>
+                            <div class="table-responsive mb-3">
+                              <table class="table table-sm table-bordered align-middle">
+                                <thead class="table-light"><tr><th style="width:30%;">Decision</th><th>Remarks</th></tr></thead>
+                                <tbody>
+                                  <tr>
+                                    <td><%= h.chairLabel %></td>
+                                    <td><%- sanitizeDescription(h.chairRemarks) %></td>
+                                  </tr>
+                                </tbody>
+                              </table>
+                            </div>
+                          <% } %>
+                        <% }); %>
+                      <% } %>
+
                       <% if (submission.metaDecisionLabel) { %>
                         <h6>
                           Meta-Reviewer Recommendation
-                          <% if (!submission.metaDecisionPublished) { %>
-                            <span class="badge bg-warning text-dark">Pending Publication</span>
-                          <% } %>
+                          <span class="badge bg-warning text-dark">Pending Publication</span>
                         </h6>
                         <div class="table-responsive mb-3">
                           <table class="table table-sm table-bordered align-middle">
@@ -430,9 +462,7 @@
                       <% if (submission.chairDecisionLabel) { %>
                         <h6>
                           Chair's Final Decision
-                          <% if (!submission.chairDecisionPublished) { %>
-                            <span class="badge bg-warning text-dark">Pending Publication</span>
-                          <% } %>
+                          <span class="badge bg-warning text-dark">Pending Publication</span>
                         </h6>
                         <div class="table-responsive mb-3">
                           <table class="table table-sm table-bordered align-middle">
@@ -447,11 +477,11 @@
                         </div>
                       <% } %>
 
-                      <% if ((!submission.reviews || submission.reviews.length === 0) && (!submission.revisedReviews || submission.revisedReviews.length === 0) && !submission.metaDecisionLabel && !submission.chairDecisionLabel) { %>
+                      <% if ((!submission.reviews || submission.reviews.length === 0) && (!submission.revisedReviews || submission.revisedReviews.length === 0) && (!submission.decisionHistory || submission.decisionHistory.length === 0) && !submission.metaDecisionLabel && !submission.chairDecisionLabel) { %>
                         <p class="text-muted text-center">No reviews yet.</p>
                       <% } %>
 
-                      <% if (!submission.chairDecisionPublished) { %>
+                      <% if (submission.canSubmitFinalDecision) { %>
                         <hr>
                         <h6>Submit Final Decision</h6>
                         <p class="small text-muted">

@@ -85,6 +85,14 @@ before(async () => {
     "insert into peer_review (conference_id, submission_id, reviewer, mean_score, remarks) values ($1,$2,$3,$4,$5)",
     [conferenceId, decidedSubmissionId, chairEmail, 4.5, "Well written."]
   );
+  // decisionHistory (migration 040) is now the only source of the "Chair's
+  // Final Decision" table - this fixture's decision was set directly on
+  // submissions, not via a publish route, so it needs a matching history
+  // row of its own.
+  await pool.query(
+    "insert into submission_decision_history (submission_id, chair_status, chair_remarks) values ($1,$2,$3)",
+    [decidedSubmissionId, "Accepted for Oral Presentation", "Strong paper, accept."]
+  );
 
   // The meta-reviewer decided "Accepted for Oral Presentation", and the
   // author has since submitted their camera-ready paper - submission_status
@@ -95,12 +103,17 @@ before(async () => {
     [conferenceId, "journey-test-author-fcrp@example.com"]
   );
   fcrpSubmissionId = fcrp.rows[0].submission_id;
+  await pool.query(
+    "insert into submission_decision_history (submission_id, chair_status, chair_remarks) values ($1,$2,$3)",
+    [fcrpSubmissionId, "Accepted for Oral Presentation", "Great revision, accept."]
+  );
 });
 
 after(async () => {
   if (conferenceId) {
     const ids = [pendingSubmissionId, deskRejectSubmissionId, decidedSubmissionId, fcrpSubmissionId];
     await pool.query("delete from peer_review where submission_id = ANY($1)", [ids]);
+    await pool.query("delete from submission_decision_history where submission_id = ANY($1)", [ids]);
     await pool.query("delete from submissions where conference_id = $1", [conferenceId]);
     await pool.query("delete from conferences where conference_id = $1", [conferenceId]);
   }
