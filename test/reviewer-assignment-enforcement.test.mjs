@@ -197,3 +197,28 @@ test("a track that has never used per-paper assignment still lets any track revi
   const html = await res.text();
   assert.doesNotMatch(html, /not assigned as a reviewer/i);
 });
+
+// GET /reviewer/:id is the per-conference reviewer panel (as opposed to the
+// cross-conference GET /reviewer/dashboard above) - it used to skip the
+// reviewers_assigned_papers filter entirely, so a reviewer landing here
+// (e.g. redirected back here after submitting a re-review) saw "Start
+// Review"/"Review Revised Paper" active for every paper on their track,
+// including ones assigned to someone else.
+test("GET /reviewer/:id (per-conference panel) hides papers assigned to someone else from an on-track but unassigned reviewer", async () => {
+  const token = reviewerToken(unassignedReviewerEmail, conferenceId);
+  const res = await get(`/reviewer/${conferenceId}`, token);
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.doesNotMatch(html, /RAE First Round/, "a paper assigned to another reviewer must not be listed as available");
+  assert.doesNotMatch(html, /RAE Revised/, "a revised paper assigned to another reviewer must not be listed as available");
+  assert.match(html, /RAE No Assignment/, "a track that never used per-paper assignment still lists every submission on it");
+});
+
+test("GET /reviewer/:id (per-conference panel) still lists a paper to the reviewer it's actually assigned to", async () => {
+  const token = reviewerToken(assignedReviewerEmail, conferenceId);
+  const res = await get(`/reviewer/${conferenceId}`, token);
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.match(html, /RAE First Round/);
+  assert.match(html, /RAE Revised/);
+});

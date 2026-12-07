@@ -341,6 +341,13 @@
                                     <li><a href="<%= submission.plagiarismReportUrl %>" target="_blank" rel="noopener">DrillBit AI &amp; Plagiarism Report</a></li>
                                 <% } %>
                             </ul>
+                        <% } else if (submission.submission_status === 'Rejected') { %>
+                            <ul class="submission-action-list">
+                                <li><a href="/submission/rejected-reviews/<%= submission.submission_id %>" target="_blank">Reviews</a></li>
+                                <% if (submission.plagiarismReportUrl) { %>
+                                    <li><a href="<%= submission.plagiarismReportUrl %>" target="_blank" rel="noopener">DrillBit AI &amp; Plagiarism Report</a></li>
+                                <% } %>
+                            </ul>
                         <% } %>
                     </td>
                     <% if (submission.submission_status === 'Submitted Final Camera Ready Paper for Oral Presentation' || submission.submission_status === 'Submitted Final Camera Ready Paper for Poster Presentation') { %>

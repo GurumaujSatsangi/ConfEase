@@ -583,6 +583,35 @@ function decisionLabelForStatus(submissionStatus) {
   return submissionStatus;
 }
 
+// Turns submission_decision_history rows (migration 040) into the
+// {round, metaLabel, metaRemarks, chairLabel, chairRemarks} shape every
+// decision-history view (the chair's Review Details modal, the author's
+// camera-ready page, the Rejected reviews pages) renders as "Round N"
+// sections. A submission whose only decision was published before
+// migration 040 existed has no history rows at all - rather than showing
+// nothing, synthesize a single round from the snapshot columns still on
+// submissions (meta_reviewer_status/remarks, submission_status/remarks)
+// so that decision isn't lost until a future round gets published for it.
+function buildDecisionHistoryForDisplay(historyRows, submission) {
+  const rounds = (historyRows || []).map((h, i) => ({
+    round: i + 1,
+    metaLabel: h.meta_reviewer_status ? decisionLabelForStatus(h.meta_reviewer_status) : null,
+    metaRemarks: h.meta_reviewer_remarks,
+    chairLabel: h.chair_status ? decisionLabelForStatus(h.chair_status) : null,
+    chairRemarks: h.chair_remarks,
+  }));
+  if (rounds.length === 0 && (submission.meta_reviewer_status || submission.remarks)) {
+    rounds.push({
+      round: 1,
+      metaLabel: submission.meta_reviewer_status ? decisionLabelForStatus(submission.meta_reviewer_status) : null,
+      metaRemarks: submission.meta_reviewer_remarks,
+      chairLabel: decisionLabelForStatus(submission.submission_status),
+      chairRemarks: submission.remarks,
+    });
+  }
+  return rounds;
+}
+
 // Email salutation: always "Dear <name>," - never "Hi"/"Hello"/"Dear <name>!".
 // Many role-assignment emails only have the recipient's email (entered by a
 // chair), not their name, so this looks the account up when needed and falls
@@ -2626,19 +2655,63 @@ app.get("/chair/dashboard/rejected-reviews/:id", checkChairAuth, async (req, res
       return res.redirect(`/chair/dashboard/view-submissions/${submission.conference_id}?message=` + encodeURIComponent("Reviews are only available here for a rejected submission."));
     }
 
-    const [reviewerResult, revisedResult] = await Promise.all([
+    const [reviewerResult, revisedResult, historyResult] = await Promise.all([
       pool.query("select * from peer_review where submission_id = $1", [submission_id]),
       pool.query("select * from revised_submissions where submission_id = $1", [submission_id]),
+      pool.query("select meta_reviewer_status, meta_reviewer_remarks, chair_status, chair_remarks, decided_at from submission_decision_history where submission_id = $1 order by decided_at asc", [submission_id]),
     ]);
 
     return res.render("rejected-reviews.ejs", {
       submission,
       reviewerRemarks: reviewerResult.rows,
       revisedSubmissionData: revisedResult.rows,
+      decisionHistory: buildDecisionHistoryForDisplay(historyResult.rows, submission),
     });
   } catch (err) {
     console.error("Error loading rejected-submission reviews:", err);
     return res.redirect("/chair/dashboard?message=" + encodeURIComponent("An unexpected error occurred while loading these reviews."));
+  }
+});
+
+// The "Reviews" link shown next to a Rejected submission in My Submissions
+// (conference.ejs) - the author-facing twin of GET
+// /chair/dashboard/rejected-reviews/:id above, same template, scoped to the
+// primary author/co-authors instead of the chair.
+app.get("/submission/rejected-reviews/:id", checkAuth, async (req, res) => {
+  const submission_id = req.params.id;
+  try {
+    const submissionResult = await pool.query(
+      "select submission_id, conference_id, title, paper_number, primary_author, co_authors, submission_status, remarks, meta_reviewer_status, meta_reviewer_remarks from submissions where submission_id = $1",
+      [submission_id]
+    );
+    const submission = submissionResult.rows[0];
+    if (!submission) {
+      return res.redirect("/dashboard?message=Submission not found.");
+    }
+    const isAuthorized = submission.primary_author === req.user.email ||
+      (Array.isArray(submission.co_authors) && submission.co_authors.includes(req.user.email));
+    if (!isAuthorized) {
+      return res.redirect("/dashboard?message=You are not authorized to view these reviews.");
+    }
+    if (submission.submission_status !== "Rejected") {
+      return res.redirect("/dashboard?message=" + encodeURIComponent("Reviews are only available here for a rejected submission."));
+    }
+
+    const [reviewerResult, revisedResult, historyResult] = await Promise.all([
+      pool.query("select * from peer_review where submission_id = $1", [submission_id]),
+      pool.query("select * from revised_submissions where submission_id = $1", [submission_id]),
+      pool.query("select meta_reviewer_status, meta_reviewer_remarks, chair_status, chair_remarks, decided_at from submission_decision_history where submission_id = $1 order by decided_at asc", [submission_id]),
+    ]);
+
+    return res.render("rejected-reviews.ejs", {
+      submission,
+      reviewerRemarks: reviewerResult.rows,
+      revisedSubmissionData: revisedResult.rows,
+      decisionHistory: buildDecisionHistoryForDisplay(historyResult.rows, submission),
+    });
+  } catch (err) {
+    console.error("Error loading rejected-submission reviews:", err);
+    return res.redirect("/dashboard?message=" + encodeURIComponent("An unexpected error occurred while loading these reviews."));
   }
 });
 
@@ -2683,12 +2756,12 @@ app.get("/reviewer/:id", checkAuth, async(req,res)=>{
     let userSubmissions = [];
     if (trackIds.length > 0) {
      const subResult = await pool.query(
-  `SELECT * FROM submissions s 
-   WHERE track_id::text = ANY($1) 
+  `SELECT * FROM submissions s
+   WHERE track_id::text = ANY($1)
    AND NOT EXISTS (
-     SELECT 1 FROM peer_review p 
-     WHERE s.submission_id::text = p.submission_id::text 
-     AND p.reviewer = $2::text 
+     SELECT 1 FROM peer_review p
+     WHERE s.submission_id::text = p.submission_id::text
+     AND p.reviewer = $2::text
    );`,
   [trackIds, req.user.email]
 );
@@ -2705,6 +2778,33 @@ app.get("/reviewer/:id", checkAuth, async(req,res)=>{
         [trackIds,req.user.email]
       );
       revisedSubmissions = revisedResult.rows;
+    }
+
+    // Per-paper reviewer assignment (reviewers_assigned_papers, set by the
+    // chair's /chair/dashboard/assign-papers/:id page) - same rule as GET
+    // /reviewer/dashboard: once a track has ANY assignment rows, only this
+    // reviewer's own assigned papers on that track stay listed with "Start
+    // Review" active; a track with no assignment rows at all keeps the old
+    // "every reviewer sees every submission on the track" behavior. This
+    // route used to skip this filter entirely, so a reviewer landing here
+    // (e.g. after submitting a re-review) would see every unreviewed
+    // submission on their tracks as available, including papers assigned
+    // to someone else.
+    if (trackIds.length > 0) {
+      const assignmentResult = await pool.query(
+        "select track, submission_id, reviewer from reviewers_assigned_papers where track = ANY($1)",
+        [trackIds]
+      );
+      const tracksWithAnyAssignment = new Set(assignmentResult.rows.map((r) => r.track));
+      const submissionsAssignedToThisReviewer = new Set(
+        assignmentResult.rows
+          .filter((r) => String(r.reviewer).toLowerCase() === String(req.user.email).toLowerCase())
+          .map((r) => r.submission_id)
+      );
+      const filterByAssignment = (rows) =>
+        rows.filter((s) => !tracksWithAnyAssignment.has(s.track_id) || submissionsAssignedToThisReviewer.has(s.submission_id));
+      userSubmissions = filterByAssignment(userSubmissions);
+      revisedSubmissions = filterByAssignment(revisedSubmissions);
     }
 
     return res.render("reviewer_dashboard", {
@@ -9090,12 +9190,22 @@ app.get("/submission/final-camera-ready/primary-author/:id", checkAuth, async (r
       return res.redirect("/dashboard?message=You have already submitted your Final Camera Ready Paper and your Presentation is also over.")
     }
 
+    // 7b. Every published round's meta-reviewer recommendation and chair
+    // decision (migration 040) - "Round 1", "Round 2", etc. below, so a
+    // revised submission's pre-revision decision stays visible alongside
+    // the one that actually accepted it.
+    const decisionHistoryResult = await pool.query(
+      `SELECT meta_reviewer_status, meta_reviewer_remarks, chair_status, chair_remarks, decided_at FROM submission_decision_history WHERE submission_id = $1 ORDER BY decided_at ASC;`,
+      [req.params.id]
+    );
+
     // 8. Render page
     res.render("submission4.ejs", {
       user: req.user,
       submission: { ...submission, track_name: trackName },
       reviewerRemarks: reviewerRemarks || [],
       revisedSubmissionData: revisedSubmissionData || null,
+      decisionHistory: buildDecisionHistoryForDisplay(decisionHistoryResult.rows, submission),
       message: req.query.message || null,
     });
 
@@ -9893,13 +10003,7 @@ app.get("/chair/dashboard/view-submissions/:id", checkChairAuth, async (req, res
       // meta-reviewer recommendation AND the chair's own decision for that
       // round, exactly as they stood when that round was published (never
       // overwritten by a later round - see migration 040).
-      s.decisionHistory = (decisionHistoryBySubmission[s.submission_id] || []).map((h, i) => ({
-        round: i + 1,
-        metaLabel: h.meta_reviewer_status ? decisionLabelForStatus(h.meta_reviewer_status) : null,
-        metaRemarks: h.meta_reviewer_remarks,
-        chairLabel: h.chair_status ? decisionLabelForStatus(h.chair_status) : null,
-        chairRemarks: h.chair_remarks,
-      }));
+      s.decisionHistory = buildDecisionHistoryForDisplay(decisionHistoryBySubmission[s.submission_id], s);
 
       // The CURRENT, not-yet-published round in progress (if any) - a new
       // meta-reviewer recommendation and/or the chair's own not-yet-

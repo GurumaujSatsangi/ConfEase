@@ -96,31 +96,33 @@
         </div>
       <% } %>
 
-      <% if (submission.meta_reviewer_status) { %>
+      <% (decisionHistory || []).forEach(function(h) { %>
         <div class="mt-4">
-          <h5>Meta-Reviewer Recommendation</h5>
-          <div class="p-3 bg-light rounded">
-            <p class="mb-2"><strong>Recommendation:</strong> <%= submission.meta_reviewer_status %></p>
-            <% if (submission.meta_reviewer_remarks) { %>
-              <%- sanitizeDescription(submission.meta_reviewer_remarks) %>
-            <% } else { %>
-              <span class="text-muted"><em>No remarks recorded.</em></span>
-            <% } %>
-          </div>
-        </div>
-      <% } %>
-
-      <div class="mt-4 mb-4">
-        <h5>Final Chair Decision</h5>
-        <div class="p-3 bg-light rounded">
-          <p class="mb-2"><strong>Decision:</strong> Rejected</p>
-          <% if (submission.remarks) { %>
-            <%- sanitizeDescription(submission.remarks) %>
-          <% } else { %>
-            <span class="text-muted"><em>No remarks recorded.</em></span>
+          <h5>Round <%= h.round %></h5>
+          <% if (h.metaLabel) { %>
+            <h6>Meta-Reviewer Recommendation</h6>
+            <div class="p-3 bg-light rounded mb-3">
+              <p class="mb-2"><strong>Recommendation:</strong> <%= h.metaLabel %></p>
+              <% if (h.metaRemarks) { %>
+                <%- sanitizeDescription(h.metaRemarks) %>
+              <% } else { %>
+                <span class="text-muted"><em>No remarks recorded.</em></span>
+              <% } %>
+            </div>
+          <% } %>
+          <% if (h.chairLabel) { %>
+            <h6>Chair's Final Decision</h6>
+            <div class="p-3 bg-light rounded mb-3">
+              <p class="mb-2"><strong>Decision:</strong> <%= h.chairLabel %></p>
+              <% if (h.chairRemarks) { %>
+                <%- sanitizeDescription(h.chairRemarks) %>
+              <% } else { %>
+                <span class="text-muted"><em>No remarks recorded.</em></span>
+              <% } %>
+            </div>
           <% } %>
         </div>
-      </div>
+      <% }); %>
     </div>
 
     <%- include('partials/footer') %>
