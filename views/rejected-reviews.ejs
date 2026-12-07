@@ -11,46 +11,57 @@
     <%- include('partials/dashboard/header') %>
 
     <div class="container">
-      <h4>Reviews</h4>
-      <h6>Paper <%= submission.paper_number != null ? String(submission.paper_number).padStart(4, '0') : '—' %>: <%= submission.title %></h6>
-      <hr />
+      <h4 class="mb-1">Reviews</h4>
+      <p class="text-muted mb-4">Paper <%= submission.paper_number != null ? String(submission.paper_number).padStart(4, '0') : '—' %>: <%= submission.title %></p>
 
-      <div class="mt-4">
-        <h5>Reviewer Feedback</h5>
+      <div class="mb-4">
+        <h5 class="mb-3">Reviewer Feedback</h5>
 
         <% if (reviewerRemarks && reviewerRemarks.length > 0) { %>
           <div class="accordion" id="reviewFeedbackAccordion">
             <% reviewerRemarks.forEach((review, index) => { %>
               <div class="accordion-item">
                 <h2 class="accordion-header" id="heading<%= index %>">
-                  <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#review<%= index %>" aria-expanded="false" aria-controls="review<%= index %>">
+                  <button class="accordion-button <%= index > 0 ? 'collapsed' : '' %>" type="button" data-bs-toggle="collapse" data-bs-target="#review<%= index %>" aria-expanded="<%= index === 0 %>" aria-controls="review<%= index %>">
                     <strong>Reviewer <%= index + 1 %></strong>
-                    <% if (review.mean_score) { %>
+                    <% if (review.mean_score != null) { %>
                       <span class="badge bg-secondary ms-2">Score: <%= review.mean_score.toFixed(2) %>/5</span>
                     <% } %>
                   </button>
                 </h2>
-                <div id="review<%= index %>" class="accordion-collapse collapse" aria-labelledby="heading<%= index %>" data-bs-parent="#reviewFeedbackAccordion">
+                <div id="review<%= index %>" class="accordion-collapse collapse <%= index === 0 ? 'show' : '' %>" aria-labelledby="heading<%= index %>" data-bs-parent="#reviewFeedbackAccordion">
                   <div class="accordion-body">
-                    <div class="mt-2">
-                      <h6><strong>Remarks</strong></h6>
-                      <div class="p-3 bg-light rounded">
-                        <% if (review.remarks && review.remarks.trim() !== '') { %>
-                          <%- sanitizeDescription(review.remarks) %>
-                        <% } else { %>
-                          <span class="text-muted"><em>No remarks provided by the reviewer.</em></span>
-                        <% } %>
+                    <div class="row mb-3 gx-4">
+                      <div class="col-md-6">
+                        <table class="table table-sm mb-0">
+                          <tr><th>Originality</th><td><% if (review.originality_score != null) { %><span class="badge bg-info"><%= review.originality_score %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                          <tr><th>Relevance</th><td><% if (review.relevance_score != null) { %><span class="badge bg-info"><%= review.relevance_score %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                          <tr><th>Technical Quality</th><td><% if (review.technical_quality_score != null) { %><span class="badge bg-info"><%= review.technical_quality_score %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                        </table>
+                      </div>
+                      <div class="col-md-6">
+                        <table class="table table-sm mb-0">
+                          <tr><th>Clarity</th><td><% if (review.clarity_score != null) { %><span class="badge bg-info"><%= review.clarity_score %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                          <tr><th>Impact</th><td><% if (review.impact_score != null) { %><span class="badge bg-info"><%= review.impact_score %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                          <tr><th>Mean Score</th><td><% if (review.mean_score != null) { %><span class="badge bg-success"><%= review.mean_score.toFixed(2) %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                        </table>
                       </div>
                     </div>
-                    <div class="mt-3">
-                      <h6><strong>Acceptance Decision</strong></h6>
-                      <div class="p-3 bg-light rounded">
-                        <% if (review.acceptance_status) { %>
-                          <%= review.acceptance_status %>
-                        <% } else { %>
-                          <span class="text-muted"><em>No acceptance decision provided by the reviewer.</em></span>
-                        <% } %>
-                      </div>
+                    <h6 class="text-muted mb-1">Remarks</h6>
+                    <div class="p-3 bg-light rounded mb-3">
+                      <% if (review.remarks && review.remarks.trim() !== '') { %>
+                        <%- sanitizeDescription(review.remarks) %>
+                      <% } else { %>
+                        <span class="text-muted"><em>No remarks provided by the reviewer.</em></span>
+                      <% } %>
+                    </div>
+                    <h6 class="text-muted mb-1">Acceptance Decision</h6>
+                    <div class="p-3 bg-light rounded">
+                      <% if (review.acceptance_status) { %>
+                        <%= review.acceptance_status %>
+                      <% } else { %>
+                        <span class="text-muted"><em>No acceptance decision provided by the reviewer.</em></span>
+                      <% } %>
                     </div>
                   </div>
                 </div>
@@ -58,29 +69,45 @@
             <% }); %>
           </div>
         <% } else { %>
-          <div class="alert alert-warning">
+          <div class="alert alert-warning mb-0">
             <i class="bi bi-exclamation-triangle"></i> No reviewer feedback available.
           </div>
         <% } %>
       </div>
 
       <% if (revisedSubmissionData && revisedSubmissionData.length > 0) { %>
-        <div class="mt-4">
-          <h5>Re-Review Feedback (After Revision)</h5>
+        <div class="mb-4">
+          <h5 class="mb-3">Re-Review Feedback (After Revision)</h5>
           <div class="accordion" id="revisedFeedbackAccordion">
             <% revisedSubmissionData.forEach((revisedData, index) => { %>
               <div class="accordion-item">
                 <h2 class="accordion-header" id="headingRevised<%= index %>">
-                  <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#revisedReview<%= index %>" aria-expanded="false" aria-controls="revisedReview<%= index %>">
+                  <button class="accordion-button <%= index > 0 ? 'collapsed' : '' %>" type="button" data-bs-toggle="collapse" data-bs-target="#revisedReview<%= index %>" aria-expanded="<%= index === 0 %>" aria-controls="revisedReview<%= index %>">
                     <strong>Re-Reviewer <%= index + 1 %></strong>
-                    <% if (revisedData.mean_score) { %>
+                    <% if (revisedData.mean_score != null) { %>
                       <span class="badge bg-secondary ms-2">Score: <%= revisedData.mean_score.toFixed(2) %>/5</span>
                     <% } %>
                   </button>
                 </h2>
-                <div id="revisedReview<%= index %>" class="accordion-collapse collapse" aria-labelledby="headingRevised<%= index %>" data-bs-parent="#revisedFeedbackAccordion">
+                <div id="revisedReview<%= index %>" class="accordion-collapse collapse <%= index === 0 ? 'show' : '' %>" aria-labelledby="headingRevised<%= index %>" data-bs-parent="#revisedFeedbackAccordion">
                   <div class="accordion-body">
-                    <h6><strong>Remarks</strong></h6>
+                    <div class="row mb-3 gx-4">
+                      <div class="col-md-6">
+                        <table class="table table-sm mb-0">
+                          <tr><th>Originality</th><td><% if (revisedData.originality_score != null) { %><span class="badge bg-info"><%= revisedData.originality_score %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                          <tr><th>Relevance</th><td><% if (revisedData.relevance_score != null) { %><span class="badge bg-info"><%= revisedData.relevance_score %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                          <tr><th>Technical Quality</th><td><% if (revisedData.technical_quality_score != null) { %><span class="badge bg-info"><%= revisedData.technical_quality_score %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                        </table>
+                      </div>
+                      <div class="col-md-6">
+                        <table class="table table-sm mb-0">
+                          <tr><th>Clarity</th><td><% if (revisedData.clarity_score != null) { %><span class="badge bg-info"><%= revisedData.clarity_score %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                          <tr><th>Impact</th><td><% if (revisedData.impact_score != null) { %><span class="badge bg-info"><%= revisedData.impact_score %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                          <tr><th>Mean Score</th><td><% if (revisedData.mean_score != null) { %><span class="badge bg-success"><%= revisedData.mean_score.toFixed(2) %>/5</span><% } else { %><span class="text-muted">N/A</span><% } %></td></tr>
+                        </table>
+                      </div>
+                    </div>
+                    <h6 class="text-muted mb-1">Remarks</h6>
                     <div class="p-3 bg-light rounded">
                       <% if (revisedData.remarks && revisedData.remarks.trim() !== '') { %>
                         <%- sanitizeDescription(revisedData.remarks) %>
@@ -96,33 +123,48 @@
         </div>
       <% } %>
 
-      <% (decisionHistory || []).forEach(function(h) { %>
-        <div class="mt-4">
-          <h5>Round <%= h.round %></h5>
-          <% if (h.metaLabel) { %>
-            <h6>Meta-Reviewer Recommendation</h6>
-            <div class="p-3 bg-light rounded mb-3">
-              <p class="mb-2"><strong>Recommendation:</strong> <%= h.metaLabel %></p>
-              <% if (h.metaRemarks) { %>
-                <%- sanitizeDescription(h.metaRemarks) %>
-              <% } else { %>
-                <span class="text-muted"><em>No remarks recorded.</em></span>
-              <% } %>
-            </div>
-          <% } %>
-          <% if (h.chairLabel) { %>
-            <h6>Chair's Final Decision</h6>
-            <div class="p-3 bg-light rounded mb-3">
-              <p class="mb-2"><strong>Decision:</strong> <%= h.chairLabel %></p>
-              <% if (h.chairRemarks) { %>
-                <%- sanitizeDescription(h.chairRemarks) %>
-              <% } else { %>
-                <span class="text-muted"><em>No remarks recorded.</em></span>
-              <% } %>
-            </div>
-          <% } %>
+      <% if (decisionHistory && decisionHistory.length > 0) { %>
+        <div class="mb-4">
+          <h5 class="mb-3">Decisions</h5>
+          <div class="accordion" id="decisionHistoryAccordion">
+            <% decisionHistory.forEach(function(h, index) { %>
+              <% const isLast = index === decisionHistory.length - 1; %>
+              <div class="accordion-item">
+                <h2 class="accordion-header" id="roundHeading<%= index %>">
+                  <button class="accordion-button <%= isLast ? '' : 'collapsed' %>" type="button" data-bs-toggle="collapse" data-bs-target="#round<%= index %>" aria-expanded="<%= isLast %>" aria-controls="round<%= index %>">
+                    <strong>Round <%= h.round %></strong>
+                    <% if (h.chairLabel) { %><span class="badge bg-secondary ms-2"><%= h.chairLabel %></span><% } %>
+                  </button>
+                </h2>
+                <div id="round<%= index %>" class="accordion-collapse collapse <%= isLast ? 'show' : '' %>" aria-labelledby="roundHeading<%= index %>" data-bs-parent="#decisionHistoryAccordion">
+                  <div class="accordion-body">
+                    <% if (h.metaLabel) { %>
+                      <h6 class="text-muted mb-1">Meta-Reviewer Recommendation: <span class="text-dark"><%= h.metaLabel %></span></h6>
+                      <div class="p-3 bg-light rounded mb-3">
+                        <% if (h.metaRemarks) { %>
+                          <%- sanitizeDescription(h.metaRemarks) %>
+                        <% } else { %>
+                          <span class="text-muted"><em>No remarks recorded.</em></span>
+                        <% } %>
+                      </div>
+                    <% } %>
+                    <% if (h.chairLabel) { %>
+                      <h6 class="text-muted mb-1">Chair's Final Decision: <span class="text-dark"><%= h.chairLabel %></span></h6>
+                      <div class="p-3 bg-light rounded">
+                        <% if (h.chairRemarks) { %>
+                          <%- sanitizeDescription(h.chairRemarks) %>
+                        <% } else { %>
+                          <span class="text-muted"><em>No remarks recorded.</em></span>
+                        <% } %>
+                      </div>
+                    <% } %>
+                  </div>
+                </div>
+              </div>
+            <% }); %>
+          </div>
         </div>
-      <% }); %>
+      <% } %>
     </div>
 
     <%- include('partials/footer') %>
