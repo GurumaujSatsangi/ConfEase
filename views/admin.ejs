@@ -157,11 +157,11 @@
           <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
         </div>
         <div class="modal-body">
-          <p class="mb-1"><b>Add Co-Author Directly</b> <span class="small text-muted">(no approval needed - use the Submission ID shown on the paper's row)</span></p>
+          <p class="mb-1"><b>Raise a Co-Author Request</b> <span class="small text-muted">(creates a Pending request - the primary author still has to approve it. Use the Submission ID shown on the paper's row)</span></p>
           <form method="post" class="d-flex gap-2 mb-3" onsubmit="this.action='/admin/submissions/' + encodeURIComponent(this.submission_id.value.trim()) + '/add-co-author';">
             <input type="text" name="submission_id" class="form-control form-control-sm" placeholder="Submission ID" required>
             <input type="email" name="email" class="form-control form-control-sm" placeholder="Co-Author Email" required>
-            <button type="submit" class="btn btn-primary btn-sm text-nowrap">Add Co-Author</button>
+            <button type="submit" class="btn btn-primary btn-sm text-nowrap">Raise Request</button>
           </form>
           <hr>
           <% if (submissionsWithRequests.length > 0) { %>

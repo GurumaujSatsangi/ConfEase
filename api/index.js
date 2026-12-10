@@ -8621,11 +8621,13 @@ app.post("/admin/co-author-requests/remove/:submission_id/:co_author", checkAuth
   }
 });
 
-// Lets the admin add a co-author to a submission directly by email, with
-// no request/approval step - unlike /join (which requires the co-author to
-// know the paper code and then wait on the primary author's approval), this
-// is for cases where support needs to unblock someone immediately (e.g. a
-// paper code mistyped due to a confusable character).
+// Lets the admin raise a co-author request on someone's behalf by email -
+// unlike /join (which requires the co-author to know the paper code), this
+// is for cases where support needs to get a request on file for them (e.g.
+// a paper code mistyped due to a confusable character). Everything past
+// that point is identical to a normal /join request: it still lands as
+// Pending and the primary author still has to approve or reject it from
+// their own dashboard, same as /admin/co-author-requests/accept|reject.
 app.post("/admin/submissions/:submission_id/add-co-author", checkAuth, requireAdmin, async (req, res) => {
   const { submission_id } = req.params;
   const email = (req.body.email || "").trim().toLowerCase();
@@ -8649,16 +8651,35 @@ app.post("/admin/submissions/:submission_id/add-co-author", checkAuth, requireAd
       return res.redirect("/admin?message=" + encodeURIComponent("This user is already a co-author of this paper."));
     }
 
-    await pool.query(
-      `UPDATE submissions
-       SET co_authors = array_append(COALESCE(co_authors, ARRAY[]::text[]), $1)
-       WHERE submission_id = $2 AND NOT ($1 = ANY(COALESCE(co_authors, ARRAY[]::text[])));`,
-      [email, submission_id]
+    const insertResult = await pool.query(
+      `INSERT INTO co_author_requests (conference_id, submission_id, primary_author, co_author, status)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (submission_id, co_author) WHERE status != 'Rejected' DO NOTHING;`,
+      [submission.conference_id, submission_id, submission.primary_author, email, "Pending"]
     );
+    if (insertResult.rowCount === 0) {
+      return res.redirect("/admin?message=" + encodeURIComponent("A pending or accepted request for this email already exists on this paper."));
+    }
 
-    return res.redirect("/admin?message=" + encodeURIComponent("Co-author added successfully."));
+    try {
+      const primaryAuthorName = await getUserDisplayName(submission.primary_author);
+      const conferenceTitle = (await pool.query("select title from conferences where conference_id = $1", [submission.conference_id])).rows[0]?.title || "the conference";
+      const paperId = formatPaperId(submission.paper_number);
+      await sendMail(
+        submission.primary_author,
+        `A co-author request has been raised for your Paper ID - ${paperId} | ${conferenceTitle}`,
+        null,
+        `<p>${greeting(primaryAuthorName)}</p>
+         <p>${escapeHtml(email)} has been added as a co-author request for your paper titled &ldquo;${escapeHtml(submission.title)}&rdquo; (${paperId}), raised by the conference admin.</p>
+         <p>Please log in to the DEI CMT portal to review and approve or reject the request.</p>`
+      );
+    } catch (emailErr) {
+      console.error("Email send error:", emailErr);
+    }
+
+    return res.redirect("/admin?message=" + encodeURIComponent("Co-author request created - awaiting the primary author's approval."));
   } catch (err) {
-    console.error("Error adding co-author (admin):", err);
+    console.error("Error adding co-author request (admin):", err);
     return res.redirect("/admin?message=Something went wrong.");
   }
 });
