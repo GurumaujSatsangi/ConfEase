@@ -8621,6 +8621,48 @@ app.post("/admin/co-author-requests/remove/:submission_id/:co_author", checkAuth
   }
 });
 
+// Lets the admin add a co-author to a submission directly by email, with
+// no request/approval step - unlike /join (which requires the co-author to
+// know the paper code and then wait on the primary author's approval), this
+// is for cases where support needs to unblock someone immediately (e.g. a
+// paper code mistyped due to a confusable character).
+app.post("/admin/submissions/:submission_id/add-co-author", checkAuth, requireAdmin, async (req, res) => {
+  const { submission_id } = req.params;
+  const email = (req.body.email || "").trim().toLowerCase();
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.redirect("/admin?message=" + encodeURIComponent("Please enter a valid email address."));
+  }
+
+  try {
+    const submissionResult = await pool.query(`SELECT * FROM submissions WHERE submission_id = $1 LIMIT 1;`, [submission_id]);
+    const submission = submissionResult.rows[0];
+    if (!submission) {
+      return res.redirect("/admin?message=Submission not found.");
+    }
+
+    if (submission.primary_author.toLowerCase() === email) {
+      return res.redirect("/admin?message=" + encodeURIComponent("This user is already the primary author of this paper."));
+    }
+
+    if ((submission.co_authors || []).some((e) => e.toLowerCase() === email)) {
+      return res.redirect("/admin?message=" + encodeURIComponent("This user is already a co-author of this paper."));
+    }
+
+    await pool.query(
+      `UPDATE submissions
+       SET co_authors = array_append(COALESCE(co_authors, ARRAY[]::text[]), $1)
+       WHERE submission_id = $2 AND NOT ($1 = ANY(COALESCE(co_authors, ARRAY[]::text[])));`,
+      [email, submission_id]
+    );
+
+    return res.redirect("/admin?message=" + encodeURIComponent("Co-author added successfully."));
+  } catch (err) {
+    console.error("Error adding co-author (admin):", err);
+    return res.redirect("/admin?message=Something went wrong.");
+  }
+});
+
 // "Send Email Alert" (Manage Co-Author Requests modal, admin dashboard) -
 // reminds the primary author that this submission has pending co-author
 // requests awaiting their decision. Lists every currently-pending request
