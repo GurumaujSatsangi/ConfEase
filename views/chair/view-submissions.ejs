@@ -46,6 +46,58 @@
         </form>
         <hr>
 
+        <button type="button" class="btn btn-outline-primary mb-3" data-bs-toggle="modal" data-bs-target="#addSubmissionModal">
+          <i class="bi bi-plus-circle"></i> Add Submission
+        </button>
+
+        <!-- Modal: Add Submission -->
+        <div class="modal fade" id="addSubmissionModal" tabindex="-1" aria-hidden="true">
+          <div class="modal-dialog modal-dialog-scrollable">
+            <div class="modal-content">
+              <form method="post" action="/chair/dashboard/add-submission/<%= confdata.conference_id %>" enctype="multipart/form-data">
+                <div class="modal-header">
+                  <h5 class="modal-title">Add Submission</h5>
+                  <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                  <div class="mb-3">
+                    <label for="addSubmissionTitle" class="form-label">Paper Title</label>
+                    <input type="text" class="form-control" id="addSubmissionTitle" name="title" required>
+                  </div>
+                  <div class="mb-3">
+                    <label for="addSubmissionAbstract" class="form-label">Abstract</label>
+                    <textarea class="form-control" id="addSubmissionAbstract" name="abstract" rows="4" required></textarea>
+                  </div>
+                  <div class="mb-3">
+                    <label for="addSubmissionTrack" class="form-label">Track/Subject Area</label>
+                    <select class="form-control" id="addSubmissionTrack" name="track_id" required>
+                      <option value="" disabled selected>Select a Track/Subject Area</option>
+                      <% if (tracks && tracks.length > 0) { %>
+                        <% tracks.forEach(function(t) { %>
+                          <option value="<%= t.track_id %>"><%= t.group_name ? t.group_name + ': ' + t.track_name : t.track_name %></option>
+                        <% }); %>
+                      <% } %>
+                    </select>
+                  </div>
+                  <div class="mb-3">
+                    <label for="addSubmissionPrimaryAuthor" class="form-label">Primary Author Email</label>
+                    <input type="email" class="form-control" id="addSubmissionPrimaryAuthor" name="primary_author" required>
+                    <small class="form-text text-muted">A submission confirmation email will be sent to this address.</small>
+                  </div>
+                  <div class="mb-3">
+                    <label for="addSubmissionFile" class="form-label">Paper File (PDF, max 4MB)</label>
+                    <input type="file" class="form-control" id="addSubmissionFile" name="file" accept="application/pdf" required>
+                  </div>
+                </div>
+                <div class="modal-footer">
+                  <button type="submit" class="btn btn-primary">Add Submission</button>
+                  <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+
         <% const uniqueGroupNames = [...new Set((tracks || []).map(t => t.group_name).filter(Boolean))]; %>
         <div class="row mb-4">
           <div class="col-md-3">

@@ -703,6 +703,18 @@ const SUBMISSION_LIFECYCLE_EMAILS = {
       `Please ensure that all the information provided in your submission is accurate and complete.<br><br>` +
       `We appreciate your interest in ${conferenceName} and look forward to your participation.`,
   }),
+  submission_added_by_admin: ({ conferenceName, authorName, title, paperId, paperCode }) => ({
+    subject: `Submission Confirmation – ${paperId} | ${conferenceName}`,
+    body:
+      `${greeting(authorName)}<br><br>` +
+      `Greetings from the ${conferenceName} Organizing Committee.<br><br>` +
+      `This email is to confirm that your paper has been submitted to ${conferenceName} on your behalf by the conference admin. The details of your submission are provided below:<br><br>` +
+      submissionDetailsBlock("Submission Details", [["Paper Title", title], ["Paper ID", paperId], ["Paper Code", paperCode]]) +
+      `<br><br>Please retain these details for future reference. The Paper ID can be used to identify your submission, while the Paper Code can be shared with your co-authors to enable them to join the paper through the DEI CMT portal.<br><br>` +
+      `Please log in to the DEI CMT portal at <a href='https://cmt.dei.ac.in'>https://cmt.dei.ac.in</a> using this email address to view your submission status. If you do not already have an account, please create one using this same email address.<br><br>` +
+      `Please ensure that all the information in your submission is accurate and complete. If any details need correction, please contact the conference organizing committee.<br><br>` +
+      `We appreciate your interest in ${conferenceName} and look forward to your participation.`,
+  }),
   submission_edited: ({ conferenceName, authorName, title, paperId, paperCode, updatedAt }) => ({
     subject: `Submission Updated Successfully – ${paperId} | ${conferenceName}`,
     body:
@@ -10529,6 +10541,138 @@ app.post("/chair/dashboard/change-submission-track/:id", checkChairAuth, async (
   );
 
   return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=Subject Area updated successfully.`);
+});
+
+// Lets a chair add a submission to the conference directly, on behalf of an
+// author (e.g. a paper collected outside the portal). Same Cloudinary
+// upload + paper_code/paper_number allocation as the author-facing /submit
+// route above, except the primary author is whatever email the chair types
+// in rather than req.user, and the confirmation email makes clear it was
+// the admin who submitted it on their behalf.
+app.post("/chair/dashboard/add-submission/:id", checkChairAuth, (req, res) => {
+  upload.single("file")(req, res, async (err) => {
+    const conferenceId = req.params.id;
+    try {
+      if (err instanceof multer.MulterError) {
+        const message = err.code === "LIMIT_FILE_SIZE"
+          ? "File size exceeds 4MB limit. Please upload a smaller file."
+          : err.message;
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=Error: ${message}`);
+      }
+
+      if (csrfRejectUnlessSkipped(req, res, `/chair/dashboard/view-submissions/${conferenceId}`)) return;
+
+      if (!(await chairOwnsConference(req.user.email, conferenceId))) {
+        return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+      }
+
+      const { title, abstract, track_id, primary_author } = req.body;
+      const email = (primary_author || "").trim().toLowerCase();
+
+      if (!title || !abstract || !track_id || !email) {
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent("All fields are required: Title, Abstract, Track, Primary Author Email and File."));
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent("Please enter a valid email address for the primary author."));
+      }
+
+      if (!req.file) {
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=Error: No file uploaded. File size must not exceed 4MB.`);
+      }
+
+      if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent("Upload service is not configured. Please contact the administrator."));
+      }
+
+      const trackCheck = await pool.query(
+        `SELECT 1 FROM conference_tracks WHERE track_id = $1 AND conference_id = $2 LIMIT 1;`,
+        [track_id, conferenceId]
+      );
+      if (trackCheck.rows.length === 0) {
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent("Invalid Track/Subject Area selected."));
+      }
+
+      if (!isAllowedDocument(req.file)) {
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=Error: Only PDF files are allowed.`);
+      }
+      // FILE-04: type:"private" - see getSignedPaperUrl.
+      const uploadResult = await uploadBufferToCloudinary(req.file.buffer, {
+        resource_type: "auto",
+        type: "private",
+        folder: "submissions",
+        public_id: `${sanitizeCloudinaryIdSegment(email)}-${Date.now()}`,
+      });
+
+      let paperCode;
+      let isUnique = false;
+      for (let attempt = 0; !isUnique; attempt++) {
+        if (attempt >= 20) throw new Error("Could not allocate a unique paper code");
+        paperCode = generator.generate({ length: 6, numbers: true });
+        const addedCount = redisClient
+          ? await redisClient.sAdd("paper_codes_set", paperCode)
+          : ((await pool.query("select 1 from submissions where paper_code = $1 limit 1", [paperCode])).rows.length === 0 ? 1 : 0);
+        if (addedCount === 1) {
+          isUnique = true;
+        }
+      }
+
+      const paperNumber = await nextPaperNumber(conferenceId);
+
+      let submission_result;
+      for (let insertAttempt = 1; ; insertAttempt++) {
+        try {
+          submission_result = await pool.query(
+            `INSERT INTO submissions
+             (conference_id, primary_author, title, abstract, track_id, file_url, file_public_id, file_resource_type, file_format, paper_code, paper_number)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *;`,
+            [
+              conferenceId,
+              email,
+              title,
+              abstract,
+              track_id,
+              uploadResult.secure_url,
+              uploadResult.public_id,
+              uploadResult.resource_type,
+              uploadResult.format,
+              paperCode,
+              paperNumber
+            ]
+          );
+          break;
+        } catch (insertErr) {
+          if (insertErr.code !== "23505" || insertAttempt >= 5) throw insertErr;
+          paperCode = generator.generate({ length: 6, numbers: true });
+        }
+      }
+
+      await invalidateConferenceSubmissionCache([email], conferenceId);
+
+      const conference_data = await pool.query("select title from conferences where conference_id=$1", [conferenceId]);
+      const authorName = await getUserDisplayName(email);
+
+      try {
+        await sendSubmissionLifecycleEmail(
+          email,
+          "submission_added_by_admin",
+          {
+            authorName,
+            conferenceName: conference_data.rows[0].title,
+            title,
+            paperId: formatPaperId(paperNumber),
+            paperCode,
+          }
+        );
+      } catch (emailErr) {
+        console.error("Email send error:", emailErr);
+      }
+
+      return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent("Submission added successfully. A confirmation email has been sent to " + email + "."));
+    } catch (error) {
+      console.error("Error adding submission (chair):", error);
+      return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=Something went wrong while adding the submission.`);
+    }
+  });
 });
 
 // Lets a chair nudge a primary author to add their co-authors on the
