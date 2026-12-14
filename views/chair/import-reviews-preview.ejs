@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DEI CMT</title>
+
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="shortcut icon" href="/dei_logo.png" type="image/x-icon" />
+  </head>
+  <body>
+    <%- include('../partials/dashboard/header') %>
+
+    <div class="container">
+      <h4>Import Reviews - Preview</h4>
+      <h6>Conference: <%= confdata.title %></h6>
+      <p class="text-muted">
+        Review the parsed rows below before importing. Rows with an error will <b>not</b> be imported -
+        fix them in your file and re-upload if needed. Only valid rows are imported when you confirm.
+      </p>
+
+      <div class="mb-3">
+        <span class="badge bg-success me-2"><%= validCount %> valid row<%= validCount === 1 ? '' : 's' %></span>
+        <span class="badge bg-danger"><%= invalidCount %> row<%= invalidCount === 1 ? '' : 's' %> with errors</span>
+      </div>
+
+      <div class="table-responsive mb-3">
+        <table class="table table-bordered table-sm align-middle">
+          <thead class="table-light">
+            <tr>
+              <th>Row</th>
+              <th>Paper ID</th>
+              <th>Round</th>
+              <th>Review Type</th>
+              <th>Reviewer</th>
+              <th>Scores (O/R/T/C/I)</th>
+              <th>Mean</th>
+              <th>Decision</th>
+              <th>Remarks</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <% rows.forEach(function(row) { %>
+              <tr class="<%= row.valid ? '' : 'table-danger' %>">
+                <td><%= row.rowNumber %></td>
+                <td><%= row.paperId %></td>
+                <td><%= row.reviewType === 'Meta' ? 'N/A' : (row.round || '-') %></td>
+                <td><%= row.reviewType || '-' %></td>
+                <td><%= row.reviewType === 'Meta' ? 'N/A' : (row.reviewerName || '-') %></td>
+                <td>
+                  <% if (row.reviewType === 'Meta') { %>
+                    N/A
+                  <% } else { %>
+                    <%= row.scores.originality ?? '-' %> / <%= row.scores.relevance ?? '-' %> / <%= row.scores.technicalQuality ?? '-' %> / <%= row.scores.clarity ?? '-' %> / <%= row.scores.impact ?? '-' %>
+                  <% } %>
+                </td>
+                <td><%= row.reviewType === 'Meta' ? 'N/A' : (row.meanScore != null ? row.meanScore.toFixed(2) : '-') %></td>
+                <td><%= row.decision || '-' %></td>
+                <td><%= row.remarks || '-' %></td>
+                <td>
+                  <% if (row.valid) { %>
+                    <span class="text-success">OK</span>
+                  <% } else { %>
+                    <span class="text-danger"><%= row.errors.join(' ') %></span>
+                  <% } %>
+                </td>
+              </tr>
+            <% }); %>
+          </tbody>
+        </table>
+      </div>
+
+      <% if (validCount > 0) { %>
+        <form method="post" action="/chair/dashboard/import-reviews/<%= confdata.conference_id %>/confirm">
+          <input type="hidden" name="import_id" value="<%= importId %>">
+          <button type="submit" class="btn btn-primary">Confirm Import (<%= validCount %> row<%= validCount === 1 ? '' : 's' %>)</button>
+          <a href="/chair/dashboard/view-submissions/<%= confdata.conference_id %>" class="btn btn-secondary">Cancel</a>
+        </form>
+      <% } else { %>
+        <p class="text-danger">No valid rows to import. Please fix the errors above and re-upload.</p>
+        <a href="/chair/dashboard/view-submissions/<%= confdata.conference_id %>" class="btn btn-secondary">Back</a>
+      <% } %>
+    </div>
+  </body>
+</html>

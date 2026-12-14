@@ -49,6 +49,41 @@
         <button type="button" class="btn btn-outline-primary mb-3" data-bs-toggle="modal" data-bs-target="#addSubmissionModal">
           <i class="bi bi-plus-circle"></i> Add Submission
         </button>
+        <button type="button" class="btn btn-outline-primary mb-3 ms-2" data-bs-toggle="modal" data-bs-target="#importReviewsModal">
+          <i class="bi bi-upload"></i> Import Reviews
+        </button>
+
+        <!-- Modal: Import Reviews -->
+        <div class="modal fade" id="importReviewsModal" tabindex="-1" aria-hidden="true">
+          <div class="modal-dialog modal-dialog-scrollable">
+            <div class="modal-content">
+              <form method="post" action="/chair/dashboard/import-reviews/<%= confdata.conference_id %>" enctype="multipart/form-data">
+                <div class="modal-header">
+                  <h5 class="modal-title">Import Reviews</h5>
+                  <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                  <p class="small text-muted">
+                    Upload an .xlsx or .csv file with a header row containing these columns:
+                    <b>Paper ID</b>, <b>Round</b> (1 or 2), <b>Review Type</b> (AI / Human / Meta),
+                    <b>Reviewer Name</b> (required for AI/Human rows), <b>Originality Score</b>,
+                    <b>Relevance Score</b>, <b>Technical Quality Score</b>, <b>Clarity Score</b>,
+                    <b>Impact Score</b>, <b>Decision</b>, <b>Remarks</b>. Scores and Remarks may be left
+                    blank. You'll see a preview of the parsed rows before anything is imported.
+                  </p>
+                  <div class="mb-3">
+                    <label for="importReviewsFile" class="form-label">Review Sheet (.xlsx or .csv, max 4MB)</label>
+                    <input type="file" class="form-control" id="importReviewsFile" name="file" accept=".xlsx,.csv" required>
+                  </div>
+                </div>
+                <div class="modal-footer">
+                  <button type="submit" class="btn btn-primary">Preview Import</button>
+                  <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
 
         <!-- Modal: Add Submission -->
         <div class="modal fade" id="addSubmissionModal" tabindex="-1" aria-hidden="true">

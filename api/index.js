@@ -128,6 +128,26 @@ const upload = multer({
   fileFilter: rejectDisallowedFileExtension,
 });
 
+// Separate multer instance, scoped only to the chair's "Import Reviews"
+// upload (view-submissions page) - kept apart from `upload` above instead of
+// extending rejectDisallowedFileExtension's fieldname branching, so nothing
+// about the existing PDF/image upload paths changes.
+const SPREADSHEET_EXTENSIONS = [".xlsx", ".csv"];
+function rejectDisallowedSpreadsheetExtension(req, file, cb) {
+  const ext = path.extname(file.originalname || "").toLowerCase();
+  if (!SPREADSHEET_EXTENSIONS.includes(ext)) {
+    const err = new multer.MulterError("LIMIT_UNEXPECTED_FILE", file.fieldname);
+    err.message = "Only .xlsx or .csv files are allowed.";
+    return cb(err);
+  }
+  return cb(null, true);
+}
+const uploadReviewImport = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 4 * 1024 * 1024 },
+  fileFilter: rejectDisallowedSpreadsheetExtension,
+});
+
 // Small deliberate pause between one bulk certificate generation and the
 // next (see the enable-pdf-download route below) - each one is ~4+ Canva
 // API calls, and Canva's published usage policy enforces a per-minute rate
@@ -2271,6 +2291,210 @@ function isDecisionAllowed(status, allowedDecisions) {
   if (status === "Accepted for Oral Presentation") return allowedDecisions.allow_oral;
   if (status === "Accepted for Poster Presentation") return allowedDecisions.allow_poster;
   return true;
+}
+
+// Chair "Import Reviews" (view-submissions page) - lets a chair bulk-load
+// offline reviews from an .xlsx/.csv sheet instead of each reviewer
+// submitting through the portal. Two-step flow: this parses + validates
+// every row (never writing anything), the route renders a preview, and only
+// a second, explicit "Confirm Import" POST actually inserts the valid rows
+// (see POST /chair/dashboard/import-reviews/:id and its /confirm sibling).
+const REVIEW_IMPORT_DECISIONS = [
+  "Accepted for Oral Presentation",
+  "Accepted for Poster Presentation",
+  "Rejected",
+  "Revision Required",
+];
+
+// Accepts a few header spellings per column so a chair's own sheet doesn't
+// have to match one exact string, but still requires a recognizable header
+// row - anything that doesn't match is simply absent from columnMap below
+// and caught by the "missing required column" check.
+const REVIEW_IMPORT_HEADER_ALIASES = {
+  "paper id": "paperId",
+  "paperid": "paperId",
+  "round": "round",
+  "review type": "reviewType",
+  "reviewer type": "reviewType",
+  "reviewer name": "reviewerName",
+  "reviewer name/label": "reviewerName",
+  "reviewer": "reviewerName",
+  "reviewer label": "reviewerName",
+  "originality score": "originality",
+  "originality": "originality",
+  "relevance score": "relevance",
+  "relevance": "relevance",
+  "technical quality score": "technicalQuality",
+  "technical quality": "technicalQuality",
+  "clarity score": "clarity",
+  "clarity": "clarity",
+  "impact score": "impact",
+  "impact": "impact",
+  "decision": "decision",
+  "remarks": "remarks",
+};
+
+function normalizeReviewImportHeaderCell(v) {
+  return String(v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+async function loadReviewImportWorksheet(buffer, filename) {
+  const workbook = new ExcelJS.Workbook();
+  if (/\.csv$/i.test(filename || "")) {
+    await workbook.csv.read(Readable.from(buffer));
+  } else {
+    await workbook.xlsx.load(buffer);
+  }
+  return workbook.worksheets[0];
+}
+
+// Returns { headerError } when the file can't be used at all (bad/missing
+// header row), otherwise { rows }: every data row, each with its own
+// `errors` array and `valid` flag - invalid rows are kept (for the preview
+// to show why) but are never part of what gets imported.
+async function parseReviewImportFile(buffer, filename, conferenceId) {
+  let worksheet;
+  try {
+    worksheet = await loadReviewImportWorksheet(buffer, filename);
+  } catch (err) {
+    return { headerError: "Could not read this file. Please upload a valid .xlsx or .csv file.", rows: [] };
+  }
+  if (!worksheet || worksheet.rowCount < 2) {
+    return { headerError: "The file has no data rows.", rows: [] };
+  }
+
+  const columnMap = {};
+  worksheet.getRow(1).eachCell({ includeEmpty: false }, (cell, colNumber) => {
+    const key = REVIEW_IMPORT_HEADER_ALIASES[normalizeReviewImportHeaderCell(cell.value)];
+    if (key) columnMap[key] = colNumber;
+  });
+  const requiredHeaders = ["paperId", "round", "reviewType", "decision"];
+  const missingHeaders = requiredHeaders.filter((h) => !columnMap[h]);
+  if (missingHeaders.length > 0) {
+    return {
+      headerError: "The file is missing required column(s): " + missingHeaders.join(", ") + ".",
+      rows: [],
+    };
+  }
+
+  // Pulled once for the whole conference instead of per-row, same N+1
+  // avoidance already used elsewhere in this file (see view-submissions).
+  const submissionsResult = await pool.query(
+    `SELECT s.submission_id, s.paper_number,
+            coalesce(g.allow_oral_decision, true) as allow_oral,
+            coalesce(g.allow_poster_decision, true) as allow_poster
+     FROM submissions s
+     LEFT JOIN conference_tracks t ON t.track_id = s.track_id
+     LEFT JOIN conference_groups g ON g.group_id = t.group_id
+     WHERE s.conference_id = $1;`,
+    [conferenceId]
+  );
+  const submissionsByPaperId = {};
+  submissionsResult.rows.forEach((s) => {
+    if (s.paper_number != null) submissionsByPaperId[String(s.paper_number)] = s;
+  });
+
+  const cellText = (row, key) => {
+    const col = columnMap[key];
+    if (!col) return "";
+    const v = row.getCell(col).value;
+    if (v == null) return "";
+    if (typeof v === "object" && v.text != null) return String(v.text).trim();
+    if (typeof v === "object" && v.result != null) return String(v.result).trim();
+    return String(v).trim();
+  };
+
+  const scoreKeys = ["originality", "relevance", "technicalQuality", "clarity", "impact"];
+  const rows = [];
+
+  worksheet.eachRow((row, rowNumber) => {
+    if (rowNumber === 1) return;
+    const isBlank = (row.values || []).every((v) => v == null || String(v).trim() === "");
+    if (isBlank) return;
+
+    const errors = [];
+
+    const paperIdRaw = cellText(row, "paperId");
+    const paperIdDigits = paperIdRaw.replace(/\D/g, "");
+    const submission = paperIdDigits ? submissionsByPaperId[String(parseInt(paperIdDigits, 10))] : null;
+    if (!paperIdRaw) errors.push("Missing Paper ID.");
+    else if (!submission) errors.push(`No submission with Paper ID "${paperIdRaw}" in this conference.`);
+
+    const reviewTypeRaw = cellText(row, "reviewType").toLowerCase();
+    const reviewType =
+      reviewTypeRaw === "ai" ? "AI" :
+      reviewTypeRaw === "human" ? "Human" :
+      reviewTypeRaw === "meta" ? "Meta" : null;
+    if (!reviewType) errors.push('Review Type must be "AI", "Human", or "Meta".');
+
+    // Round only matters for AI/Human rows (picks peer_review vs
+    // revised_submissions) - Meta rows always write the single current
+    // meta_reviewer_decision row for the submission, same as the
+    // meta-reviewer's own recommendation page, so round is ignored there.
+    const roundRaw = cellText(row, "round");
+    let round = null;
+    if (reviewType !== "Meta") {
+      round = roundRaw === "1" || roundRaw === "2" ? roundRaw : null;
+      if (!round) errors.push('Round must be "1" or "2" for AI/Human rows.');
+    }
+
+    const reviewerName = cellText(row, "reviewerName");
+    if (reviewType && reviewType !== "Meta" && !reviewerName) {
+      errors.push("Reviewer Name is required for AI/Human rows.");
+    }
+
+    const decisionRaw = cellText(row, "decision");
+    const decision = REVIEW_IMPORT_DECISIONS.find((d) => d.toLowerCase() === decisionRaw.toLowerCase()) || null;
+    if (!decisionRaw) errors.push("Missing Decision.");
+    else if (!decision) errors.push(`Decision "${decisionRaw}" is not a recognized value.`);
+    else if (submission) {
+      if (decision === "Accepted for Oral Presentation" && !submission.allow_oral) {
+        errors.push("This submission's Track does not allow an Oral decision.");
+      }
+      if (decision === "Accepted for Poster Presentation" && !submission.allow_poster) {
+        errors.push("This submission's Track does not allow a Poster decision.");
+      }
+    }
+
+    // Scores (and their mean) are optional here - unlike the portal's own
+    // review form, which still requires all 5 - and are not used at all for
+    // Meta rows (meta_reviewer_decision has no score columns).
+    const scores = {};
+    let hasInvalidScore = false;
+    if (reviewType !== "Meta") {
+      scoreKeys.forEach((k) => {
+        const raw = cellText(row, k);
+        if (raw === "") { scores[k] = null; return; }
+        const n = parseFloat(raw);
+        if (!Number.isFinite(n)) { hasInvalidScore = true; scores[k] = null; }
+        else scores[k] = n;
+      });
+      if (hasInvalidScore) errors.push("One or more scores is not a valid number (leave the cell blank instead of invalid text).");
+    }
+    const allScoresPresent = reviewType !== "Meta" && scoreKeys.every((k) => scores[k] != null);
+    const meanScore = allScoresPresent
+      ? scoreKeys.reduce((sum, k) => sum + scores[k], 0) / scoreKeys.length
+      : null;
+
+    const remarks = cellText(row, "remarks") || null;
+
+    rows.push({
+      rowNumber,
+      paperId: paperIdRaw,
+      submissionId: submission ? submission.submission_id : null,
+      round,
+      reviewType,
+      reviewerName: reviewerName || null,
+      scores,
+      meanScore,
+      decision,
+      remarks,
+      errors,
+      valid: errors.length === 0,
+    });
+  });
+
+  return { headerError: null, rows };
 }
 
 // True once every reviewer assigned to a submission's Subject Area has
@@ -10673,6 +10897,152 @@ app.post("/chair/dashboard/add-submission/:id", checkChairAuth, (req, res) => {
       return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=Something went wrong while adding the submission.`);
     }
   });
+});
+
+// Step 1 of "Import Reviews": parses + validates the uploaded sheet (see
+// parseReviewImportFile above) and renders a preview - nothing is written
+// to peer_review/revised_submissions/meta_reviewer_decision yet. The valid
+// rows are stashed in the chair's own session, keyed by a one-time import
+// id, for POST .../confirm (just below) to actually insert once the chair
+// reviews the preview and submits that second form.
+app.post("/chair/dashboard/import-reviews/:id", checkChairAuth, (req, res) => {
+  uploadReviewImport.single("file")(req, res, async (err) => {
+    const conferenceId = req.params.id;
+    try {
+      if (err instanceof multer.MulterError) {
+        const message = err.code === "LIMIT_FILE_SIZE"
+          ? "File size exceeds 4MB limit."
+          : err.message;
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=Error: ${message}`);
+      }
+
+      if (csrfRejectUnlessSkipped(req, res, `/chair/dashboard/view-submissions/${conferenceId}`)) return;
+
+      if (!(await chairOwnsConference(req.user.email, conferenceId))) {
+        return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+      }
+
+      if (!req.file) {
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent("No file uploaded."));
+      }
+
+      const confResult = await pool.query("select conference_id, title from conferences where conference_id=$1", [conferenceId]);
+      if (!confResult.rows[0]) {
+        return res.redirect("/chair/dashboard?message=Conference not found.");
+      }
+
+      const { headerError, rows } = await parseReviewImportFile(req.file.buffer, req.file.originalname, conferenceId);
+      if (headerError) {
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent(headerError));
+      }
+      if (rows.length === 0) {
+        return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent("The file has no data rows."));
+      }
+
+      const validRows = rows.filter((r) => r.valid);
+      const importId = crypto.randomBytes(16).toString("hex");
+      req.session.pendingReviewImports = req.session.pendingReviewImports || {};
+      req.session.pendingReviewImports[importId] = {
+        conferenceId,
+        createdAt: Date.now(),
+        validRows,
+      };
+
+      return res.render("chair/import-reviews-preview.ejs", {
+        confdata: confResult.rows[0],
+        importId,
+        rows,
+        validCount: validRows.length,
+        invalidCount: rows.length - validRows.length,
+      });
+    } catch (error) {
+      console.error("Error parsing review import file:", error);
+      return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent("Something went wrong while reading the file."));
+    }
+  });
+});
+
+// Step 2 of "Import Reviews": actually inserts the rows the chair confirmed
+// from the preview. AI/Human rows go to peer_review (round 1) or
+// revised_submissions (round 2), same shape/columns POST /mark-as-reviewed
+// and /mark-as-re-reviewed already use (those two routes are untouched and
+// keep requiring all 5 scores for a reviewer's own portal submission - this
+// relaxed, scores-optional path exists only here). Meta rows upsert
+// meta_reviewer_decision by submission_id, identical to
+// POST /submit-meta-reviewer-decision/:id's own insert.
+app.post("/chair/dashboard/import-reviews/:id/confirm", checkChairAuth, async (req, res) => {
+  const conferenceId = req.params.id;
+  try {
+    if (!(await chairOwnsConference(req.user.email, conferenceId))) {
+      return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+    }
+
+    const importId = req.body.import_id;
+    const pending = req.session.pendingReviewImports && req.session.pendingReviewImports[importId];
+    if (!pending || pending.conferenceId !== conferenceId) {
+      return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent("This import has expired or was already processed. Please upload the file again."));
+    }
+
+    let importedCount = 0;
+    let skippedDuplicate = 0;
+
+    for (const row of pending.validRows) {
+      if (row.reviewType === "Meta") {
+        await pool.query(
+          `INSERT INTO meta_reviewer_decision (submission_id, status, remarks)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (submission_id) DO UPDATE SET status = excluded.status, remarks = excluded.remarks;`,
+          [row.submissionId, row.decision, row.remarks]
+        );
+        importedCount++;
+        continue;
+      }
+
+      if (row.round === "2") {
+        await pool.query(
+          `INSERT INTO revised_submissions (
+             submission_id, originality_score, relevance_score, technical_quality_score,
+             clarity_score, impact_score, mean_score, acceptance_status, review_status,
+             reviewer, remarks, review_type
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'Re-Reviewed',$9,$10,$11);`,
+          [
+            row.submissionId,
+            row.scores.originality, row.scores.relevance, row.scores.technicalQuality,
+            row.scores.clarity, row.scores.impact, row.meanScore,
+            row.decision, row.reviewerName, row.remarks, row.reviewType,
+          ]
+        );
+        importedCount++;
+      } else {
+        const insertResult = await pool.query(
+          `INSERT INTO peer_review (
+             conference_id, submission_id, review_status, remarks,
+             originality_score, relevance_score, technical_quality_score,
+             clarity_score, impact_score, mean_score, reviewer, acceptance_status, review_type
+           )
+           VALUES ($1,$2,'Reviewed',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+           ON CONFLICT (submission_id, reviewer) DO NOTHING;`,
+          [
+            conferenceId, row.submissionId, row.remarks,
+            row.scores.originality, row.scores.relevance, row.scores.technicalQuality,
+            row.scores.clarity, row.scores.impact, row.meanScore,
+            row.reviewerName, row.decision, row.reviewType,
+          ]
+        );
+        if (insertResult.rowCount === 0) { skippedDuplicate++; continue; }
+        importedCount++;
+      }
+    }
+
+    delete req.session.pendingReviewImports[importId];
+
+    const summary = `Imported ${importedCount} review(s).` +
+      (skippedDuplicate > 0 ? ` ${skippedDuplicate} row(s) skipped (that Reviewer Name already has a review for that paper).` : "");
+    return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent(summary));
+  } catch (error) {
+    console.error("Error confirming review import:", error);
+    return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=` + encodeURIComponent("Something went wrong while importing reviews."));
+  }
 });
 
 // Lets a chair nudge a primary author to add their co-authors on the
