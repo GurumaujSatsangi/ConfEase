@@ -11045,6 +11045,163 @@ app.post("/chair/dashboard/import-reviews/:id/confirm", checkChairAuth, async (r
   }
 });
 
+// Escapes a single CSV field per RFC 4180: wraps in quotes (doubling any
+// embedded quote) whenever the value contains a comma, quote, or newline -
+// left bare otherwise so plain values stay readable in the raw file.
+function csvField(value) {
+  const str = value === null || value === undefined ? "" : String(value);
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+// Downloads every submitted paper for this conference (optionally narrowed
+// to one Subject Area/track via ?track_id=) into a single .zip, same
+// streaming-fetch-from-Cloudinary approach as the Desk Review page's own
+// "Download All" (see /chair/dashboard/desk/download-all/:id above) - never
+// buffers the whole set in memory, and purely reads/downloads: nothing is
+// deleted or modified. Entry names are "<Paper ID> - <Paper Title>.<ext>",
+// deduped the same way.
+app.get("/chair/dashboard/export-submissions/:id", checkChairAuth, async (req, res) => {
+  const conference_id = req.params.id;
+  if (!(await chairOwnsConference(req.user.email, conference_id))) {
+    return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+  }
+
+  const trackId = req.query.track_id && req.query.track_id !== "all" ? req.query.track_id : null;
+
+  try {
+    const submissionsResult = trackId
+      ? await pool.query(
+          "select * from submissions where conference_id=$1 and track_id=$2 order by paper_number nulls last, created_at",
+          [conference_id, trackId]
+        )
+      : await pool.query(
+          "select * from submissions where conference_id=$1 order by paper_number nulls last, created_at",
+          [conference_id]
+        );
+    const submissions = submissionsResult.rows;
+
+    if (submissions.length === 0) {
+      return res.redirect(`/chair/dashboard/view-submissions/${conference_id}?message=` + encodeURIComponent("No submissions found to export for that track."));
+    }
+
+    let zipName = `submissions-${conference_id}.zip`;
+    if (trackId) {
+      const trackRow = await pool.query("select track_name from conference_tracks where track_id=$1", [trackId]);
+      const safeTrackName = String(trackRow.rows[0]?.track_name || trackId).replace(/[\\/:*?"<>|]/g, "_").trim().slice(0, 60);
+      zipName = `submissions-${safeTrackName}.zip`;
+    }
+
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="${zipName}"`);
+
+    const archive = new ZipArchive({ zlib: { level: 9 } });
+    archive.on("error", (archiveErr) => {
+      console.error("Error building submissions export zip:", archiveErr);
+      res.end();
+    });
+    archive.pipe(res);
+
+    const usedEntryNames = new Set();
+
+    for (const submission of submissions) {
+      const signedUrl = getSignedPaperUrl(submission);
+      if (!signedUrl) continue;
+
+      let fileResponse;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15_000);
+        try {
+          fileResponse = await fetch(signedUrl, { signal: controller.signal });
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch (fetchErr) {
+        console.error(`Error fetching file for submission ${submission.submission_id}:`, fetchErr);
+        continue;
+      }
+      if (!fileResponse.ok) {
+        console.error(`Non-OK response (${fileResponse.status}) fetching file for submission ${submission.submission_id}`);
+        continue;
+      }
+
+      const fileBuffer = Buffer.from(await fileResponse.arrayBuffer());
+      const paperId = formatPaperId(submission.paper_number) || submission.submission_id;
+      const extension = submission.file_format ? `.${submission.file_format}` : "";
+      const safeTitle = String(submission.title || "Untitled").replace(/[\\/:*?"<>|]/g, "_").trim().slice(0, 80);
+
+      let entryName = `${paperId} - ${safeTitle}${extension}`;
+      let dedupeSuffix = 2;
+      while (usedEntryNames.has(entryName)) {
+        entryName = `${paperId} - ${safeTitle} (${dedupeSuffix})${extension}`;
+        dedupeSuffix++;
+      }
+      usedEntryNames.add(entryName);
+
+      archive.append(fileBuffer, { name: entryName });
+    }
+
+    await archive.finalize();
+  } catch (err) {
+    console.error("Error building submissions export:", err);
+    if (!res.headersSent) {
+      return res.redirect(`/chair/dashboard/view-submissions/${conference_id}?message=Error exporting submissions.`);
+    }
+    res.end();
+  }
+});
+
+// A single-sheet CSV of every submission in this conference - Paper ID,
+// Paper Title, File Link, Primary Author Name/Email, Track (the
+// conference_groups umbrella) and Subject Area (the conference_tracks row
+// underneath it) - same Track/Subject Area naming split already used
+// elsewhere on this page (see trackMap above). Read-only: nothing is
+// deleted or changed.
+app.get("/chair/dashboard/export-submissions-csv/:id", checkChairAuth, async (req, res) => {
+  const conference_id = req.params.id;
+  if (!(await chairOwnsConference(req.user.email, conference_id))) {
+    return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT s.*, t.track_name, g.group_name, u.name AS primary_author_name
+       FROM submissions s
+       LEFT JOIN conference_tracks t ON t.track_id = s.track_id
+       LEFT JOIN conference_groups g ON g.group_id = t.group_id
+       LEFT JOIN users u ON u.email = s.primary_author
+       WHERE s.conference_id = $1
+       ORDER BY s.paper_number NULLS LAST, s.created_at;`,
+      [conference_id]
+    );
+
+    const header = ["Paper ID", "Paper Title", "File Link", "Primary Author Name", "Primary Author Email", "Track", "Subject Area"];
+    const lines = [header.map(csvField).join(",")];
+
+    for (const s of result.rows) {
+      lines.push([
+        formatPaperId(s.paper_number) || s.submission_id,
+        s.title,
+        getSignedPaperUrl(s) || "",
+        s.primary_author_name || "",
+        s.primary_author || "",
+        s.group_name || "",
+        s.track_name || "",
+      ].map(csvField).join(","));
+    }
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="submissions-${conference_id}.csv"`);
+    res.send(lines.join("\r\n"));
+  } catch (err) {
+    console.error("Error building submissions CSV export:", err);
+    return res.redirect(`/chair/dashboard/view-submissions/${conference_id}?message=Error exporting submissions CSV.`);
+  }
+});
+
 // Lets a chair nudge a primary author to add their co-authors on the
 // portal (e.g. the chair notices, from the uploaded paper itself, that
 // co-authors are listed there but never joined via Paper Code). Purely a

@@ -53,6 +53,23 @@
           <i class="bi bi-upload"></i> Import Reviews
         </button>
 
+        <div class="dropdown d-inline-block mb-3 ms-2">
+          <button class="btn btn-outline-primary dropdown-toggle" type="button" id="exportSubmissionsDropdown" data-bs-toggle="dropdown" aria-expanded="false">
+            <i class="bi bi-download"></i> Export Submissions
+          </button>
+          <ul class="dropdown-menu" aria-labelledby="exportSubmissionsDropdown">
+            <li><a class="dropdown-item" href="/chair/dashboard/export-submissions/<%= confdata.conference_id %>?track_id=all">All Tracks Combined (.zip)</a></li>
+            <% if (tracks && tracks.length > 0) { %>
+              <li><hr class="dropdown-divider"></li>
+              <% tracks.forEach(function(t) { %>
+                <li><a class="dropdown-item" href="/chair/dashboard/export-submissions/<%= confdata.conference_id %>?track_id=<%= t.track_id %>"><%= t.group_name ? t.group_name + ': ' + t.track_name : t.track_name %> (.zip)</a></li>
+              <% }); %>
+            <% } %>
+            <li><hr class="dropdown-divider"></li>
+            <li><a class="dropdown-item" href="/chair/dashboard/export-submissions-csv/<%= confdata.conference_id %>">Submission Details (.csv)</a></li>
+          </ul>
+        </div>
+
         <!-- Modal: Import Reviews -->
         <div class="modal fade" id="importReviewsModal" tabindex="-1" aria-hidden="true">
           <div class="modal-dialog modal-dialog-scrollable">
