@@ -29,7 +29,7 @@ import { ZipArchive } from "archiver";
 import fs from "fs";
 import os from "os";
 import { uploadToDrive, deleteDriveFile, isDriveConfigured } from "../drive.js";
-import { getMp4DurationSeconds, readZip, paperNumberFromReportName } from "../fileChecks.js";
+import { readZip, paperNumberFromReportName } from "../fileChecks.js";
 
 // Conference descriptions are rich text from the chair editor. Only safe formatting is kept.
 const DESCRIPTION_OPTIONS = {
@@ -876,8 +876,6 @@ const CSP_DIRECTIVES = {
   styleSrc: ["'self'", "'unsafe-inline'", "https://cdn.jsdelivr.net", "https://fonts.googleapis.com", "https://kit.fontawesome.com"],
   fontSrc: ["'self'", "https://cdn.jsdelivr.net", "https://fonts.gstatic.com", "https://kit.fontawesome.com", "data:"],
   imgSrc: ["'self'", "data:", "https://res.cloudinary.com"],
-  // blob: lets the registration page read a chosen video's length.
-  mediaSrc: ["'self'", "blob:"],
   connectSrc: ["'self'", "https://kit.fontawesome.com"],
   objectSrc: ["'none'"],
   baseUri: ["'self'"],
@@ -9726,9 +9724,6 @@ const MAX_BIO_WORDS = 100;
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
 const MAX_PPT_BYTES = 25 * 1024 * 1024;
 const MAX_PHOTO_BYTES = 1.5 * 1024 * 1024;
-// "1 to 2 minutes", with half a second of slack for encoder rounding.
-const MIN_VIDEO_SECONDS = 59.5;
-const MAX_VIDEO_SECONDS = 120.5;
 
 // Written to disk rather than memory: a video can be 100 MB.
 const registrationUpload = multer({
@@ -9766,12 +9761,6 @@ async function validateRegistration({ submission, body, files, coAuthors }) {
   const video = files.video;
   if (!video) return "Please upload your presentation video.";
   if (path.extname(video.originalname).toLowerCase() !== ".mp4") return "The video must be an MP4 file.";
-  const seconds = await getMp4DurationSeconds(video.path);
-  if (seconds === null) return "We could not read the video's length. Please export it again as a standard MP4.";
-  if (seconds < MIN_VIDEO_SECONDS || seconds > MAX_VIDEO_SECONDS) {
-    const total = Math.round(seconds);
-    return `The video must be between 1 and 2 minutes long. Yours is ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}.`;
-  }
 
   const ppt = files.ppt;
   if (!ppt && submission.submission_status === "Submitted Final Camera Ready Paper for Oral Presentation") {

@@ -54,7 +54,7 @@
         <div class="mb-3">
           <label for="video" class="form-label">Presentation Video <span class="text-danger">*</span></label>
           <input type="file" class="form-control" name="video" id="video" accept=".mp4,video/mp4" required>
-          <small class="form-text text-muted">A video presenting your paper/poster. MP4 only, <strong>1 to 2 minutes long</strong>, up to 100 MB.</small>
+          <small class="form-text text-muted">A video presenting your paper/poster. MP4 only, up to 100 MB.</small>
         </div>
 
         <div class="mb-3">
@@ -115,27 +115,10 @@
           });
         });
 
-        // Length in seconds, or null if this browser cannot read it (the
-        // server checks it again in every case).
-        function videoSeconds(file) {
-          return new Promise(function (resolve) {
-            const player = document.createElement('video');
-            const url = URL.createObjectURL(file);
-            const done = function (value) { URL.revokeObjectURL(url); resolve(value); };
-            player.preload = 'metadata';
-            player.onloadedmetadata = function () { done(Number.isFinite(player.duration) ? player.duration : null); };
-            player.onerror = function () { done(null); };
-            setTimeout(function () { done(null); }, 5000);
-            player.src = url;
-          });
-        }
-
-        async function findProblem() {
+        function findProblem() {
           const video = document.getElementById('video').files[0];
           const ppt = document.getElementById('ppt').files[0];
           if (video.size > 100 * MB) return 'The video must not exceed 100 MB.';
-          const seconds = await videoSeconds(video);
-          if (seconds !== null && (seconds < 59.5 || seconds > 120.5)) return 'The video must be between 1 and 2 minutes long.';
           if (isOralPresentation && !ppt) return 'The PPT is mandatory for Oral Presentation.';
           if (ppt && ppt.size > 25 * MB) return 'The PPT must not exceed 25 MB.';
           for (const box of document.querySelectorAll('.co-author-bio')) {
@@ -150,7 +133,7 @@
         form.addEventListener('submit', async function (e) {
           e.preventDefault();
 
-          const problem = await findProblem();
+          const problem = findProblem();
           if (problem) {
             Swal.fire({ icon: 'warning', title: 'Please check your details', text: problem });
             return;

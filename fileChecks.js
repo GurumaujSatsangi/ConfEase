@@ -1,58 +1,5 @@
 // Content checks for uploaded files, plus ZIP reading for bulk reports.
-import fs from "fs";
 import yauzl from "yauzl";
-
-// Duration in seconds from an MP4's moov/mvhd box, or null if the file
-// isn't an MP4 or doesn't record its length.
-export async function getMp4DurationSeconds(filePath) {
-  const handle = await fs.promises.open(filePath, "r");
-  try {
-    const { size: fileSize } = await handle.stat();
-    const read = async (position, length) => {
-      const buf = Buffer.alloc(length);
-      const { bytesRead } = await handle.read(buf, 0, length, position);
-      return bytesRead === length ? buf : null;
-    };
-    // Finds a child box of the given type between start and end.
-    const findBox = async (type, start, end) => {
-      let offset = start;
-      while (offset + 8 <= end) {
-        const header = await read(offset, 8);
-        if (!header) return null;
-        let size = header.readUInt32BE(0);
-        let headerSize = 8;
-        if (size === 1) {
-          const large = await read(offset + 8, 8);
-          if (!large) return null;
-          size = Number(large.readBigUInt64BE(0));
-          headerSize = 16;
-        } else if (size === 0) {
-          size = end - offset;
-        }
-        if (size < headerSize) return null;
-        if (header.toString("latin1", 4, 8) === type) {
-          return { start: offset + headerSize, end: Math.min(offset + size, end) };
-        }
-        offset += size;
-      }
-      return null;
-    };
-
-    if (!(await findBox("ftyp", 0, fileSize))) return null;
-    const moov = await findBox("moov", 0, fileSize);
-    const mvhd = moov && (await findBox("mvhd", moov.start, moov.end));
-    if (!mvhd) return null;
-
-    const version = (await read(mvhd.start, 1))?.[0];
-    const body = await read(mvhd.start, version === 1 ? 32 : 20);
-    if (!body) return null;
-    const timescale = body.readUInt32BE(version === 1 ? 20 : 12);
-    const duration = version === 1 ? Number(body.readBigUInt64BE(24)) : body.readUInt32BE(16);
-    return timescale && duration ? duration / timescale : null;
-  } finally {
-    await handle.close();
-  }
-}
 
 // Lists a ZIP's files. With `wanted`, also returns those entries' contents.
 // Folders and macOS metadata are skipped; oversized entries get no data.

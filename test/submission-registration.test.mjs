@@ -222,7 +222,7 @@ test("My Submissions shows the Link for Online Attendees for online poster/oral 
   assert.ok(!offlineOralHtml.includes("Link for Online Attendees"), "an offline oral registration must not show the vc_link even though the track has one");
 });
 
-test("POST rejects an invalid mode of presentation, a missing video and a wrong video length, without writing a row", async () => {
+test("POST rejects an invalid mode of presentation, and a missing video, without writing a row", async () => {
   const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Poster Presentation");
 
   const badMode = await post(`/submission/register/${submissionId}`, {
@@ -234,11 +234,6 @@ test("POST rejects an invalid mode of presentation, a missing video and a wrong 
   const fields = { mode_of_presentation: "Online", attending_offline: "1" };
   const missingVideo = await post(`/submission/register/${submissionId}`, fields, { video: null });
   assert.match(loc(missingVideo), /upload your presentation video/);
-
-  for (const seconds of [30, 180]) {
-    const wrongLength = await post(`/submission/register/${submissionId}`, fields, { video: seconds });
-    assert.match(loc(wrongLength), /between 1 and 2 minutes/);
-  }
 
   const rowCount = (await pool.query("select count(*) from registration where submission_id = $1", [submissionId])).rows[0].count;
   assert.equal(Number(rowCount), 0);
