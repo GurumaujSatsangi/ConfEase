@@ -8,8 +8,20 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import jwt from "jsonwebtoken";
 import crypto from "node:crypto";
+import { Writable } from "node:stream";
 
 process.env.SKIP_AUTOLISTEN = "1"; // see api/index.js - avoids a second, unclosable app.listen(port)
+
+// Author photos are faked: nothing leaves this machine.
+const { v2: cloudinary } = await import("cloudinary");
+cloudinary.uploader.upload_stream = (options, callback) => new Writable({
+  write(chunk, _encoding, done) { done(); },
+  final(done) {
+    done();
+    const publicId = `${options.folder}/${options.public_id}`;
+    callback(null, { public_id: publicId, resource_type: "image", secure_url: `https://res.cloudinary.com/test/${publicId}` });
+  },
+});
 
 const { default: app } = await import("../api/index.js");
 const { default: pool } = await import("../config/db.js");
@@ -45,6 +57,8 @@ const post = (path, fields, { video = 90, ppt = false } = {}) => {
   for (const [key, value] of Object.entries(fields)) form.append(key, value);
   if (video !== null) form.append("video", new Blob([mp4(video)]), "talk.mp4");
   if (ppt) form.append("ppt", new Blob([pptx]), "slides.pptx");
+  form.append("bio_0", "Primary author biography");
+  form.append("photo_0", new Blob([Buffer.from([0x89, 0x50, 0x4e, 0x47])]), "me.png");
   return fetch(base + path, { method: "POST", redirect: "manual", headers, body: form });
 };
 const loc = (res) => decodeURIComponent(res.headers.get("location") || "");

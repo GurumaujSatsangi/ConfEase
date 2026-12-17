@@ -63,9 +63,9 @@
           <small class="form-text text-muted">.pptx only, up to 25 MB. <strong>Mandatory for Oral Presentation.</strong></small>
         </div>
 
-        <% if (coAuthors.length > 0) { %>
-          <h5 class="mt-4">Co-Author Details</h5>
-          <p class="text-muted">A short bio (up to <%= maxBioWords %> words) and a photograph (PNG, JPG or JPEG, up to 1.5 MB) are required for every co-author.</p>
+        <% if (authors.length > 0) { %>
+          <h5 class="mt-4">Author Details</h5>
+          <p class="text-muted">A short bio (up to <%= maxBioWords %> words) and a photograph (PNG, JPG or JPEG, up to 1.5 MB) are required for every author, including the primary author.</p>
           <div class="table-responsive">
             <table class="table table-bordered align-middle">
               <thead class="table-light">
@@ -77,9 +77,9 @@
                 </tr>
               </thead>
               <tbody>
-                <% coAuthors.forEach(function (person, i) { %>
+                <% authors.forEach(function (person, i) { %>
                   <tr>
-                    <td><%= person.name || '—' %></td>
+                    <td><%= person.name || '—' %><% if (person.isPrimary) { %> <span class="badge bg-primary">Primary Author</span><% } %></td>
                     <td><%= person.email %></td>
                     <td>
                       <textarea class="form-control co-author-bio" name="bio_<%= i %>" rows="3" required></textarea>

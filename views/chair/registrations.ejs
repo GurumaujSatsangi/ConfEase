@@ -114,7 +114,7 @@
                               <p class="mb-0"><strong>Link to PPT:</strong> <a href="<%= row.pptLink %>" target="_blank" rel="noopener"><%= row.pptLink %></a></p>
                               <% } %>
                               <% if (row.coAuthorDetails.length > 0) { %>
-                              <p class="mt-2 mb-1"><strong>Co-Author Details:</strong></p>
+                              <p class="mt-2 mb-1"><strong>Author Details:</strong></p>
                               <% row.coAuthorDetails.forEach(function(person) { %>
                                 <div class="d-flex mb-2">
                                   <a href="<%= person.photo_url %>" target="_blank" rel="noopener"><img src="<%= person.photo_url %>" alt="Photograph of <%= person.name || person.email %>" class="me-2" style="width:56px;height:56px;object-fit:cover;"></a>

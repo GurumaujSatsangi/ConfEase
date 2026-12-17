@@ -242,10 +242,12 @@ function register(submissionId, change = () => {}) {
   form.set("attending_offline", "0");
   form.set("video", new Blob([mp4(90)]), "talk.mp4");
   form.set("ppt", new Blob([pptx]), "slides.pptx");
-  form.set("bio_0", "First co-author biography");
-  form.set("photo_0", new Blob([png]), "one.png");
-  form.set("bio_1", "Second co-author biography");
-  form.set("photo_1", new Blob([jpg]), "two.jpeg");
+  form.set("bio_0", "Primary author biography");
+  form.set("photo_0", new Blob([png]), "primary.png");
+  form.set("bio_1", "First co-author biography");
+  form.set("photo_1", new Blob([png]), "one.png");
+  form.set("bio_2", "Second co-author biography");
+  form.set("photo_2", new Blob([jpg]), "two.jpeg");
   change(form);
   return request(`/submission/register/${submissionId}`, authorToken, { method: "POST", body: form });
 }
@@ -255,7 +257,7 @@ const oralReady = "Submitted Final Camera Ready Paper for Oral Presentation";
 test("co-authors: the form lists them, and bad bios or photos are rejected before anything is uploaded", async () => {
   const id = await makeSubmission(140, oralReady, { co: coAuthors });
   const page = await (await request(`/submission/register/${id}`, authorToken)).text();
-  for (const expected of ["Co One", coAuthors[1], 'name="bio_1"', 'name="photo_1"']) assert.ok(page.includes(expected), expected);
+  for (const expected of ["Primary Author", authorEmail, "Co One", coAuthors[1], 'name="bio_2"', 'name="photo_2"']) assert.ok(page.includes(expected), expected);
 
   const cases = [
     [(f) => f.delete("bio_1"), /enter a short bio/],
@@ -292,28 +294,30 @@ test("co-authors: a valid registration stores them and shows them to the author,
 
   const rows = (await pool.query("select * from registration_co_authors where submission_id = $1 order by email", [id])).rows;
   assert.deepEqual(rows.map((r) => [r.email, r.name, r.bio]), [
+    [authorEmail, null, "Primary author biography"],
     [coAuthors[0], "Co One", "First co-author biography"],
     [coAuthors[1], null, "Second co-author biography"],
   ]);
-  assert.equal(uploads.length, before + 2);
+  assert.equal(uploads.length, before + 3);
   assert.ok(rows.every((r) => r.photo_url.includes("co-author-photos/")));
 
   const authorPage = await (await request(`/conference/${conferenceId}`, authorToken)).text();
   const chairPage = await (await request(`/chair/dashboard/registrations/${conferenceId}`, chairToken)).text();
   for (const html of [authorPage, chairPage]) {
     assert.ok(html.includes("First co-author biography"));
-    assert.ok(html.includes(rows[1].photo_url));
+    assert.ok(html.includes(rows[2].photo_url));
   }
 
   const exported = await request(`/chair/dashboard/registrations/${conferenceId}/export`, chairToken);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(Buffer.from(await exported.arrayBuffer()));
   const sheetRows = [];
-  workbook.getWorksheet("Co-Author Details").eachRow((row) => sheetRows.push(row.values.slice(1)));
+  workbook.getWorksheet("Author Details").eachRow((row) => sheetRows.push(row.values.slice(1)));
   const mine = sheetRows.filter((r) => r[0] === "0142");
-  assert.equal(mine.length, 2);
-  assert.equal(mine[0][4], "First co-author biography");
-  assert.equal(mine[0][5], rows[0].photo_url);
+  assert.equal(mine.length, 3);
+  assert.equal(mine[0][3], authorEmail, "the primary author is listed first");
+  assert.equal(mine[0][4], "Primary author biography");
+  assert.equal(mine[0][5], rows.find((r) => r.email === authorEmail).photo_url);
 });
 
 // ---- Import Reviews: Chair rows ----

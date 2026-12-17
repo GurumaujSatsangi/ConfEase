@@ -3721,7 +3721,7 @@ app.get("/conference/:id",checkAuth,async(req,res)=>{
     );
     registrationResult.rows.forEach((r) => { registrationBySubmission[r.submission_id] = r; });
     const coAuthorDetails = await pool.query(
-      "select * from registration_co_authors where submission_id = ANY($1) order by email",
+      "select c.* from registration_co_authors c join submissions s on s.submission_id = c.submission_id where c.submission_id = ANY($1) order by (lower(c.email) = lower(s.primary_author)) desc, c.email",
       [registeredSubmissionIds]
     );
     coAuthorDetails.rows.forEach((c) => {
@@ -9734,14 +9734,16 @@ const registrationUpload = multer({
   limits: { fileSize: MAX_VIDEO_BYTES, files: 60, fields: 100, fieldSize: 16 * 1024 },
 });
 
-// The submission's co-authors with their account names, in submission order.
-async function loadCoAuthors(submission) {
-  const emails = [...new Set((submission.co_authors || []).map((e) => String(e).trim()).filter(Boolean))]
-    .filter((e) => e.toLowerCase() !== String(submission.primary_author).toLowerCase());
-  if (emails.length === 0) return [];
+// The primary author, then the co-authors in submission order, with their
+// account names.
+async function loadAuthors(submission) {
+  const primary = String(submission.primary_author).trim();
+  const coAuthors = [...new Set((submission.co_authors || []).map((e) => String(e).trim()).filter(Boolean))]
+    .filter((e) => e.toLowerCase() !== primary.toLowerCase());
+  const emails = [primary, ...coAuthors];
   const result = await pool.query("select email, name from users where lower(email) = ANY($1)", [emails.map((e) => e.toLowerCase())]);
   const names = Object.fromEntries(result.rows.map((u) => [u.email.toLowerCase(), u.name]));
-  return emails.map((email) => ({ email, name: names[email.toLowerCase()] || "" }));
+  return emails.map((email, i) => ({ email, name: names[email.toLowerCase()] || "", isPrimary: i === 0 }));
 }
 
 async function fileStartsWith(filePath, bytes) {
@@ -9756,7 +9758,7 @@ async function fileStartsWith(filePath, bytes) {
 }
 
 // Returns an error message for the first invalid input, or null.
-async function validateRegistration({ submission, body, files, coAuthors }) {
+async function validateRegistration({ submission, body, files, authors }) {
   if (!["Online", "Offline"].includes(body.mode_of_presentation)) return "Please select a valid mode of presentation.";
   const offline = String(body.attending_offline ?? "").trim();
   if (!/^\d{1,3}$/.test(offline)) return "Please enter a valid number of authors attending offline.";
@@ -9776,8 +9778,8 @@ async function validateRegistration({ submission, body, files, coAuthors }) {
     if (ppt.size > MAX_PPT_BYTES) return "The PPT must not exceed 25 MB.";
   }
 
-  for (let i = 0; i < coAuthors.length; i++) {
-    const who = coAuthors[i].name || coAuthors[i].email;
+  for (let i = 0; i < authors.length; i++) {
+    const who = authors[i].name || authors[i].email;
     const bio = String(body[`bio_${i}`] || "").trim();
     if (!bio) return `Please enter a short bio for ${who}.`;
     if (bio.split(/\s+/).length > MAX_BIO_WORDS) return `The bio for ${who} must not exceed ${MAX_BIO_WORDS} words.`;
@@ -9863,7 +9865,7 @@ app.get("/submission/register/:id", checkAuth, async (req, res) => {
     return res.render("registration.ejs", {
       user: req.user,
       submission,
-      coAuthors: await loadCoAuthors(submission),
+      authors: await loadAuthors(submission),
       maxBioWords: MAX_BIO_WORDS,
       conferenceTitle: conferenceResult.rows[0]?.title || "",
       primaryAuthorFormatted: formatAuthor(submission.primary_author),
@@ -9899,8 +9901,8 @@ app.post("/submission/register/:id", checkAuth, async (req, res) => {
         if (csrfRejectUnlessSkipped(req, res, formUrl)) return;
 
         const files = Object.fromEntries((req.files || []).map((f) => [f.fieldname, f]));
-        const coAuthors = await loadCoAuthors(submission);
-        const problem = await validateRegistration({ submission, body: req.body || {}, files, coAuthors });
+        const authors = await loadAuthors(submission);
+        const problem = await validateRegistration({ submission, body: req.body || {}, files, authors });
         if (problem) return back(problem);
         if (!isDriveConfigured()) {
           console.error("Google Drive is not configured; registration uploads are unavailable.");
@@ -9922,14 +9924,14 @@ app.post("/submission/register/:id", checkAuth, async (req, res) => {
         }
 
         const people = [];
-        for (let i = 0; i < coAuthors.length; i++) {
+        for (let i = 0; i < authors.length; i++) {
           const photo = await uploadBufferToCloudinary(await fs.promises.readFile(files[`photo_${i}`].path), {
             resource_type: "image",
             folder: "co-author-photos",
             public_id: `${submission.submission_id}-${i}-${Date.now()}`,
           });
           photoIds.push(photo.public_id);
-          people.push({ ...coAuthors[i], bio: String(req.body[`bio_${i}`]).trim(), photoUrl: photo.secure_url, photoId: photo.public_id });
+          people.push({ ...authors[i],bio: String(req.body[`bio_${i}`]).trim(), photoUrl: photo.secure_url, photoId: photo.public_id });
         }
 
         const client = await pool.connect();
@@ -10771,7 +10773,7 @@ async function loadRegistrationsDashboardData(conferenceId) {
   const formatNameEmail = (email) => (nameByEmail[email] ? `${nameByEmail[email]} (${email})` : email);
 
   const detailsResult = await pool.query(
-    "select * from registration_co_authors where submission_id = ANY($1) order by email",
+    "select c.* from registration_co_authors c join submissions s on s.submission_id = c.submission_id where c.submission_id = ANY($1) order by (lower(c.email) = lower(s.primary_author)) desc, c.email",
     [submissionsResult.rows.map((s) => s.submission_id)]
   );
   const detailsBySubmission = {};
@@ -10867,12 +10869,12 @@ app.get("/chair/dashboard/registrations/:id/export", checkChairAuth, conferenceO
       });
     }
 
-    const coAuthorSheet = workbook.addWorksheet("Co-Author Details");
+    const coAuthorSheet = workbook.addWorksheet("Author Details");
     coAuthorSheet.columns = [
       { header: "Paper ID", key: "paperId", width: 12 },
       { header: "Title", key: "title", width: 40 },
-      { header: "Co-Author Name", key: "name", width: 28 },
-      { header: "Co-Author Email", key: "email", width: 32 },
+      { header: "Author Name", key: "name", width: 28 },
+      { header: "Author Email", key: "email", width: 32 },
       { header: "Short Bio", key: "bio", width: 70 },
       { header: "Photograph", key: "photo", width: 60 },
     ];
