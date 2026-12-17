@@ -52,7 +52,7 @@
                   <% if (row.reviewType === 'Meta') { %>
                     N/A
                   <% } else { %>
-                    <%= row.scores.originality ?? '-' %> / <%= row.scores.relevance ?? '-' %> / <%= row.scores.technicalQuality ?? '-' %> / <%= row.scores.clarity ?? '-' %> / <%= row.scores.impact ?? '-' %>
+                    <%= row.scores.originality ?? 'N.A.' %> / <%= row.scores.relevance ?? 'N.A.' %> / <%= row.scores.technicalQuality ?? 'N.A.' %> / <%= row.scores.clarity ?? 'N.A.' %> / <%= row.scores.impact ?? 'N.A.' %>
                   <% } %>
                 </td>
                 <td><%= row.reviewType === 'Meta' ? 'N/A' : (row.meanScore != null ? row.meanScore.toFixed(2) : '-') %></td>

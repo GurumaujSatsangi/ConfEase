@@ -1,0 +1,4 @@
+Paper ID,Round,Review Type,Reviewer Name,Originality Score,Relevance Score,Technical Quality Score,Clarity Score,Impact Score,Decision,Remarks
+101,1,AI,Demo AI Reviewer,4,5,4,4,5,Accepted for Oral Presentation,Demo row: all five scores; mean is calculated automatically.
+102,1,Human,Demo Reviewer A,4,,3,,4,Revision Required,Demo row: partial scores are allowed; leave unused score cells blank.
+103,,Meta,,,,,,,Accepted for Poster Presentation,Demo Meta row: Round and score cells are ignored.

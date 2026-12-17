@@ -752,7 +752,7 @@ const SUBMISSION_LIFECYCLE_EMAILS = {
       `Greetings from the ${conferenceName} Organizing Committee.<br><br>` +
       `We would like to inform you that the desk review of your submission has been completed. The decision and relevant details are provided below.<br><br>` +
       submissionDetailsBlock("Submission Details", [["Paper Title", title], ["Paper ID", paperId], ["Desk Review Decision", decision], ["Remarks", remarks]]) +
-      `<br><br>Please note, DESK ACCEPT means that your submission will be sent to the reviewers for Peer Review Process and DESK REJECT means that you submission will not be sent to the reviewers for Peer Review Process. The AI & Plagiariam report for your report may be available on your dashboard under the 'My Submissions' section.<br><br>`,
+      `<br><br>Please note, DESK ACCEPT means that your submission will be sent to the reviewers for Peer Review Process and DESK REJECT means that your paper will not be sent to the reviewers for Peer Review Process. The AI & Plagiariam report for your report may be available on your dashboard under the 'My Submissions' section.<br><br>`,
   }),
   peer_review_decision: ({ conferenceName, authorName, title, paperId, decision, reviewerComments }) => ({
     subject: `Peer Review Decision – ${paperId} | ${conferenceName}`,
@@ -2330,6 +2330,8 @@ const REVIEW_IMPORT_HEADER_ALIASES = {
   "clarity": "clarity",
   "impact score": "impact",
   "impact": "impact",
+  "mean score": "meanScore",
+  "mean": "meanScore",
   "decision": "decision",
   "remarks": "remarks",
 };
@@ -2368,7 +2370,7 @@ async function parseReviewImportFile(buffer, filename, conferenceId) {
     const key = REVIEW_IMPORT_HEADER_ALIASES[normalizeReviewImportHeaderCell(cell.value)];
     if (key) columnMap[key] = colNumber;
   });
-  const requiredHeaders = ["paperId", "round", "reviewType", "decision"];
+  const requiredHeaders = ["paperId", "round", "reviewType", "meanScore", "decision"];
   const missingHeaders = requiredHeaders.filter((h) => !columnMap[h]);
   if (missingHeaders.length > 0) {
     return {
@@ -2456,9 +2458,8 @@ async function parseReviewImportFile(buffer, filename, conferenceId) {
       }
     }
 
-    // Scores (and their mean) are optional here - unlike the portal's own
-    // review form, which still requires all 5 - and are not used at all for
-    // Meta rows (meta_reviewer_decision has no score columns).
+    // Component scores are optional for imported AI/Human reviews; the mean
+    // score is required and supplied by the chair. Meta rows have no scores.
     const scores = {};
     let hasInvalidScore = false;
     if (reviewType !== "Meta") {
@@ -2471,10 +2472,14 @@ async function parseReviewImportFile(buffer, filename, conferenceId) {
       });
       if (hasInvalidScore) errors.push("One or more scores is not a valid number (leave the cell blank instead of invalid text).");
     }
-    const allScoresPresent = reviewType !== "Meta" && scoreKeys.every((k) => scores[k] != null);
-    const meanScore = allScoresPresent
-      ? scoreKeys.reduce((sum, k) => sum + scores[k], 0) / scoreKeys.length
-      : null;
+    const meanScoreRaw = cellText(row, "meanScore");
+    const parsedMeanScore = meanScoreRaw === "" ? NaN : Number(meanScoreRaw);
+    const meanScore = reviewType === "Meta" ? null : parsedMeanScore;
+    if (reviewType && reviewType !== "Meta" && meanScoreRaw === "") {
+      errors.push("Missing Mean Score.");
+    } else if (reviewType && reviewType !== "Meta" && !Number.isFinite(parsedMeanScore)) {
+      errors.push("Mean Score must be a valid number.");
+    }
 
     const remarks = cellText(row, "remarks") || null;
 
@@ -3317,23 +3322,8 @@ app.post("/submit-desk-decision/:id",checkChairAuth,async(req,res)=>{
 
   if(decision=='DESK REJECT'){
     return res.redirect("/chair/dashboard/desk/remarks-for-rejection/"+submission_id);
-  }else {
-    const authorName = await getUserDisplayName(data.rows[0].primary_author);
-    const deskConference = await pool.query("select title from conferences where conference_id = $1", [data.rows[0].conference_id]);
-    await sendSubmissionLifecycleEmail(
-      data.rows[0].primary_author,
-      "desk_review_decision",
-      {
-        authorName,
-        conferenceName: deskConference.rows[0]?.title || "the conference",
-        title: data.rows[0].title,
-        paperId: formatPaperId(data.rows[0].paper_number),
-        decision: "ACCEPTED",
-      },
-      data.rows[0].co_authors
-    );
-    return res.redirect("/chair/dashboard/desk/"+data.rows[0].conference_id+"?message=Submission Status Updated ("+decision+")");
   }
+  return res.redirect("/chair/dashboard/desk/"+data.rows[0].conference_id+"?message=Submission Status Updated ("+decision+")");
 })
 
 app.get("/chair/dashboard/desk/remarks-for-rejection/:id",checkChairAuth,async(req,res)=>{
