@@ -342,24 +342,24 @@
                                   </button>
                                 </h2>
                                 <div id="registrationDetails-<%= submission.submission_id %>" class="accordion-collapse collapse" data-bs-parent="#registrationAccordion-<%= submission.submission_id %>">
-                                  <div class="accordion-body">
+                                  <div class="accordion-body text-start">
                                     <p class="mb-1"><strong>Mode of Presentation:</strong> <%= submission.registration.mode_of_presentation %></p>
                                     <p class="mb-1"><strong>Number of Authors attending Offline:</strong> <%= submission.registration.attending_offline %></p>
-                                    <p class="<%= submission.registration.ppt_link ? 'mb-1' : 'mb-0' %>"><strong>Link to Video:</strong> <a href="<%= submission.registration.link_to_video %>" target="_blank" rel="noopener"><%= submission.registration.link_to_video %></a></p>
+                                    <p class="<%= submission.registration.ppt_link ? 'mb-1' : 'mb-0' %>"><strong>Link to Video:</strong> <a href="<%= submission.registration.link_to_video %>" target="_blank" rel="noopener">Click Here</a></p>
                                     <% if (submission.registration.ppt_link) { %>
-                                    <p class="mb-0"><strong>Link to PPT:</strong> <a href="<%= submission.registration.ppt_link %>" target="_blank" rel="noopener"><%= submission.registration.ppt_link %></a></p>
+                                    <p class="mb-0"><strong>Link to PPT:</strong> <a href="<%= submission.registration.ppt_link %>" target="_blank" rel="noopener">Click Here</a></p>
                                     <% } %>
                                     <% if (submission.registration.coAuthorDetails) { %>
                                     <p class="mt-2 mb-1"><strong>Co-Author Details:</strong></p>
                                     <div class="table-responsive">
                                       <table class="table table-sm table-bordered align-middle mb-0">
-                                        <tr><th>Photograph</th><th>Name</th><th>Email</th><th>Short Bio</th></tr>
+                                        <tr><th>Photograph</th><th>Name</th><th>Email</th><th class="text-center">Bio</th></tr>
                                         <% submission.registration.coAuthorDetails.forEach(function(person) { %>
                                         <tr>
                                           <td><a href="<%= person.photo_url %>" target="_blank" rel="noopener"><img src="<%= person.photo_url %>" alt="Photograph of <%= person.name || person.email %>" style="width:56px;height:56px;object-fit:cover;"></a></td>
                                           <td><%= person.name || '—' %></td>
                                           <td><%= person.email %></td>
-                                          <td><%= person.bio %></td>
+                                          <td class="text-center"><button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="popover" data-bs-trigger="focus" data-bs-placement="left" data-bs-container="body" data-bs-title="Short Bio" data-bs-content="<%= person.bio %>" aria-label="View short bio of <%= person.name || person.email %>"><i class="bi bi-eye"></i></button></td>
                                         </tr>
                                         <% }); %>
                                       </table>
