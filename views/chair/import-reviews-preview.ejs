@@ -45,17 +45,17 @@
               <tr class="<%= row.valid ? '' : 'table-danger' %>">
                 <td><%= row.rowNumber %></td>
                 <td><%= row.paperId %></td>
-                <td><%= row.reviewType === 'Meta' ? 'N/A' : (row.round || '-') %></td>
+                <td><%= ['Meta','Chair'].includes(row.reviewType) ? 'N/A' : (row.round || '-') %></td>
                 <td><%= row.reviewType || '-' %></td>
-                <td><%= row.reviewType === 'Meta' ? 'N/A' : (row.reviewerName || '-') %></td>
+                <td><%= ['Meta','Chair'].includes(row.reviewType) ? 'N/A' : (row.reviewerName || '-') %></td>
                 <td>
-                  <% if (row.reviewType === 'Meta') { %>
+                  <% if (['Meta','Chair'].includes(row.reviewType)) { %>
                     N/A
                   <% } else { %>
                     <%= row.scores.originality ?? 'N.A.' %> / <%= row.scores.relevance ?? 'N.A.' %> / <%= row.scores.technicalQuality ?? 'N.A.' %> / <%= row.scores.clarity ?? 'N.A.' %> / <%= row.scores.impact ?? 'N.A.' %>
                   <% } %>
                 </td>
-                <td><%= row.reviewType === 'Meta' ? 'N/A' : (row.meanScore != null ? row.meanScore.toFixed(2) : '-') %></td>
+                <td><%= ['Meta','Chair'].includes(row.reviewType) ? 'N/A' : (row.meanScore != null ? row.meanScore.toFixed(2) : '-') %></td>
                 <td><%= row.decision || '-' %></td>
                 <td><%= row.remarks || '-' %></td>
                 <td>

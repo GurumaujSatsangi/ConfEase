@@ -2430,22 +2430,25 @@ async function parseReviewImportFile(buffer, filename, conferenceId) {
     const reviewType =
       reviewTypeRaw === "ai" ? "AI" :
       reviewTypeRaw === "human" ? "Human" :
-      reviewTypeRaw === "meta" ? "Meta" : null;
-    if (!reviewType) errors.push('Review Type must be "AI", "Human", or "Meta".');
+      reviewTypeRaw === "meta" ? "Meta" :
+      reviewTypeRaw === "chair" ? "Chair" : null;
+    if (!reviewType) errors.push('Review Type must be "AI", "Human", "Meta", or "Chair".');
+    // Meta and Chair rows carry only a decision and remarks.
+    const isDecisionRow = reviewType === "Meta" || reviewType === "Chair";
 
     // Round only matters for AI/Human rows (picks peer_review vs
-    // revised_submissions) - Meta rows always write the single current
-    // meta_reviewer_decision row for the submission, same as the
-    // meta-reviewer's own recommendation page, so round is ignored there.
+    // revised_submissions) - Meta/Chair rows always write the single current
+    // meta_reviewer_decision / chair_final_decision row for the submission,
+    // so round is ignored there.
     const roundRaw = cellText(row, "round");
     let round = null;
-    if (reviewType !== "Meta") {
+    if (!isDecisionRow) {
       round = roundRaw === "1" || roundRaw === "2" ? roundRaw : null;
       if (!round) errors.push('Round must be "1" or "2" for AI/Human rows.');
     }
 
     const reviewerName = cellText(row, "reviewerName");
-    if (reviewType && reviewType !== "Meta" && !reviewerName) {
+    if (reviewType && !isDecisionRow && !reviewerName) {
       errors.push("Reviewer Name is required for AI/Human rows.");
     }
 
@@ -2463,10 +2466,10 @@ async function parseReviewImportFile(buffer, filename, conferenceId) {
     }
 
     // Component scores are optional for imported AI/Human reviews; the mean
-    // score is required and supplied by the chair. Meta rows have no scores.
+    // score is required and supplied by the chair. Meta/Chair rows have no scores.
     const scores = {};
     let hasInvalidScore = false;
-    if (reviewType !== "Meta") {
+    if (!isDecisionRow) {
       scoreKeys.forEach((k) => {
         const raw = cellText(row, k);
         if (raw === "") { scores[k] = null; return; }
@@ -2478,10 +2481,10 @@ async function parseReviewImportFile(buffer, filename, conferenceId) {
     }
     const meanScoreRaw = cellText(row, "meanScore");
     const parsedMeanScore = meanScoreRaw === "" ? NaN : Number(meanScoreRaw);
-    const meanScore = reviewType === "Meta" ? null : parsedMeanScore;
-    if (reviewType && reviewType !== "Meta" && meanScoreRaw === "") {
+    const meanScore = isDecisionRow ? null : parsedMeanScore;
+    if (reviewType && !isDecisionRow && meanScoreRaw === "") {
       errors.push("Missing Mean Score.");
-    } else if (reviewType && reviewType !== "Meta" && !Number.isFinite(parsedMeanScore)) {
+    } else if (reviewType && !isDecisionRow && !Number.isFinite(parsedMeanScore)) {
       errors.push("Mean Score must be a valid number.");
     }
 
@@ -11327,7 +11330,9 @@ app.post("/chair/dashboard/import-reviews/:id", checkChairAuth, (req, res) => {
 // keep requiring all 5 scores for a reviewer's own portal submission - this
 // relaxed, scores-optional path exists only here). Meta rows upsert
 // meta_reviewer_decision by submission_id, identical to
-// POST /submit-meta-reviewer-decision/:id's own insert.
+// POST /submit-meta-reviewer-decision/:id's own insert. Chair rows upsert
+// chair_final_decision the same way POST /chair/dashboard/submit-final-decision/:id
+// does - staged only, nothing reaches the author until the chair publishes.
 app.post("/chair/dashboard/import-reviews/:id/confirm", checkChairAuth, async (req, res) => {
   const conferenceId = req.params.id;
   try {
@@ -11348,6 +11353,17 @@ app.post("/chair/dashboard/import-reviews/:id/confirm", checkChairAuth, async (r
       if (row.reviewType === "Meta") {
         await pool.query(
           `INSERT INTO meta_reviewer_decision (submission_id, status, remarks)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (submission_id) DO UPDATE SET status = excluded.status, remarks = excluded.remarks;`,
+          [row.submissionId, row.decision, row.remarks]
+        );
+        importedCount++;
+        continue;
+      }
+
+      if (row.reviewType === "Chair") {
+        await pool.query(
+          `INSERT INTO chair_final_decision (submission_id, status, remarks)
            VALUES ($1, $2, $3)
            ON CONFLICT (submission_id) DO UPDATE SET status = excluded.status, remarks = excluded.remarks;`,
           [row.submissionId, row.decision, row.remarks]

@@ -315,3 +315,37 @@ test("co-authors: a valid registration stores them and shows them to the author,
   assert.equal(mine[0][4], "First co-author biography");
   assert.equal(mine[0][5], rows[0].photo_url);
 });
+
+// ---- Import Reviews: Chair rows ----
+
+test("a Chair row in Import Reviews saves a pending chair decision only", async () => {
+  const id = await makeSubmission(901, "Submitted for Review");
+  const csv = [
+    "Paper ID,Round,Review Type,Mean Score,Reviewer Name,Decision,Remarks",
+    "901,,chair,,,Rejected,Out of scope",
+  ].join("\n");
+  const form = new FormData();
+  form.append("file", new Blob([csv], { type: "text/csv" }), "decisions.csv");
+  const preview = await request(`/chair/dashboard/import-reviews/${conferenceId}`, chairToken, { method: "POST", body: form });
+  assert.equal(preview.status, 200);
+  const cookie = preview.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+  const html = await preview.text();
+  assert.match(html, /1 valid row/);
+  const importId = html.match(/name="import_id" value="([0-9a-f]+)"/)[1];
+
+  const confirm = await request(`/chair/dashboard/import-reviews/${conferenceId}/confirm`, chairToken, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+    body: `import_id=${importId}`,
+  });
+  assert.match(loc(confirm), /Imported 1 review/);
+
+  const chair = await pool.query("select status, remarks from chair_final_decision where submission_id = $1", [id]);
+  assert.deepEqual(chair.rows, [{ status: "Rejected", remarks: "Out of scope" }]);
+  const meta = await pool.query("select 1 from meta_reviewer_decision where submission_id = $1", [id]);
+  assert.equal(meta.rowCount, 0);
+  const reviews = await pool.query("select 1 from peer_review where submission_id = $1", [id]);
+  assert.equal(reviews.rowCount, 0);
+  assert.equal((await submissionRow(id)).submission_status, "Submitted for Review");
+  await pool.query("delete from chair_final_decision where submission_id = $1", [id]);
+});
