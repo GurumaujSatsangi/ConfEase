@@ -759,7 +759,7 @@ const SUBMISSION_LIFECYCLE_EMAILS = {
       `<br><br>Please note, DESK ACCEPT means that your submission will be sent to the reviewers for Peer Review Process and DESK REJECT means that your paper will not be sent to the reviewers for Peer Review Process. The AI & Plagiariam report for your report may be available on your dashboard under the 'My Submissions' section.<br><br>`,
   }),
   peer_review_decision: ({ conferenceName, authorName, title, paperId, decision, reviewerComments }) => ({
-    subject: `Peer Review Decision – ${paperId} | ${conferenceName}`,
+    subject: `Paper Decision – ${paperId} | ${conferenceName}`,
     body:
       `${greeting(authorName)}<br><br>` +
       `Greetings from the ${conferenceName} Organizing Committee.<br><br>` +
