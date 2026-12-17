@@ -1873,3 +1873,49 @@ CREATE POLICY users_update_self ON public.users FOR UPDATE USING (((email)::text
 -- PostgreSQL database dump complete
 --
 
+
+--
+-- Migrations 039-042, added here so a fresh database matches the app.
+--
+
+SET search_path = public;
+
+CREATE TABLE IF NOT EXISTS public.chair_final_decision (
+    submission_id uuid NOT NULL,
+    status character varying,
+    remarks text
+);
+ALTER TABLE ONLY public.chair_final_decision
+    DROP CONSTRAINT IF EXISTS chair_final_decision_pkey;
+ALTER TABLE ONLY public.chair_final_decision
+    ADD CONSTRAINT chair_final_decision_pkey PRIMARY KEY (submission_id);
+
+ALTER TABLE public.submissions
+  ADD COLUMN IF NOT EXISTS meta_reviewer_status character varying,
+  ADD COLUMN IF NOT EXISTS meta_reviewer_remarks text;
+
+CREATE TABLE IF NOT EXISTS public.submission_decision_history (
+    id bigserial PRIMARY KEY,
+    submission_id uuid NOT NULL,
+    meta_reviewer_status character varying,
+    meta_reviewer_remarks text,
+    chair_status character varying,
+    chair_remarks text,
+    decided_at timestamp without time zone NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS submission_decision_history_submission_id_idx
+  ON public.submission_decision_history (submission_id);
+
+ALTER TABLE public.peer_review ADD COLUMN IF NOT EXISTS review_type text DEFAULT 'Human';
+ALTER TABLE public.revised_submissions ADD COLUMN IF NOT EXISTS review_type text DEFAULT 'Human';
+
+CREATE TABLE IF NOT EXISTS public.registration_co_authors (
+    submission_id uuid NOT NULL REFERENCES public.submissions(submission_id) ON DELETE CASCADE,
+    email character varying NOT NULL,
+    name text,
+    bio text NOT NULL,
+    photo_url text NOT NULL,
+    photo_public_id text,
+    PRIMARY KEY (submission_id, email)
+);
+

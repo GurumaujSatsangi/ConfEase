@@ -52,6 +52,47 @@
         <button type="button" class="btn btn-outline-primary mb-3 ms-2" data-bs-toggle="modal" data-bs-target="#importReviewsModal">
           <i class="bi bi-upload"></i> Import Reviews
         </button>
+        <button type="button" class="btn btn-outline-primary mb-3 ms-2" data-bs-toggle="modal" data-bs-target="#bulkReportsModal">
+          <i class="bi bi-file-earmark-zip"></i> Bulk Upload DrillBit Reports
+        </button>
+
+        <!-- Modal: Bulk Upload DrillBit Reports -->
+        <% const reportGroups = [...new Map((tracks || []).filter(t => t.group_id).map(t => [t.group_id, t.group_name])).entries()]; %>
+        <div class="modal fade" id="bulkReportsModal" tabindex="-1" aria-hidden="true">
+          <div class="modal-dialog">
+            <div class="modal-content">
+              <form method="post" action="/chair/dashboard/bulk-reports/<%= confdata.conference_id %>" enctype="multipart/form-data">
+                <div class="modal-header">
+                  <h5 class="modal-title">Bulk Upload DrillBit AI &amp; Plagiarism Reports</h5>
+                  <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                  <p class="small text-muted">
+                    Upload a ZIP of PDF reports for one Track. Each file name must contain the Paper ID, for example
+                    <b>DB_AI_Report_0120 - Paper title.pdf</b>. You will see a preview before anything is uploaded.
+                  </p>
+                  <div class="mb-3">
+                    <label for="bulkReportsTrack" class="form-label">Track</label>
+                    <select class="form-control" id="bulkReportsTrack" name="group_id" required>
+                      <option value="" disabled selected>Select a Track</option>
+                      <% reportGroups.forEach(function(g) { %>
+                        <option value="<%= g[0] %>"><%= g[1] %></option>
+                      <% }); %>
+                    </select>
+                  </div>
+                  <div class="mb-3">
+                    <label for="bulkReportsFile" class="form-label">ZIP file (max 100 MB, each PDF up to 10 MB)</label>
+                    <input type="file" class="form-control" id="bulkReportsFile" name="reports" accept=".zip" required>
+                  </div>
+                </div>
+                <div class="modal-footer">
+                  <button type="submit" class="btn btn-primary">Preview</button>
+                  <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
 
         <div class="dropdown d-inline-block mb-3 ms-2">
           <button class="btn btn-outline-primary dropdown-toggle" type="button" id="exportSubmissionsDropdown" data-bs-toggle="dropdown" aria-expanded="false">

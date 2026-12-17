@@ -26,6 +26,10 @@ import { attachCsrfToken, injectCsrfIntoForms, verifyCsrfToken, csrfRejectUnless
 import helmet from "helmet"
 import ExcelJS from "exceljs";
 import { ZipArchive } from "archiver";
+import fs from "fs";
+import os from "os";
+import { uploadToDrive, deleteDriveFile, isDriveConfigured } from "../drive.js";
+import { getMp4DurationSeconds, readZip, paperNumberFromReportName } from "../fileChecks.js";
 
 // Conference descriptions are rich text from the chair editor. Only safe formatting is kept.
 const DESCRIPTION_OPTIONS = {
@@ -872,6 +876,8 @@ const CSP_DIRECTIVES = {
   styleSrc: ["'self'", "'unsafe-inline'", "https://cdn.jsdelivr.net", "https://fonts.googleapis.com", "https://kit.fontawesome.com"],
   fontSrc: ["'self'", "https://cdn.jsdelivr.net", "https://fonts.gstatic.com", "https://kit.fontawesome.com", "data:"],
   imgSrc: ["'self'", "data:", "https://res.cloudinary.com"],
+  // blob: lets the registration page read a chosen video's length.
+  mediaSrc: ["'self'", "blob:"],
   connectSrc: ["'self'", "https://kit.fontawesome.com"],
   objectSrc: ["'none'"],
   baseUri: ["'self'"],
@@ -3186,6 +3192,196 @@ app.post("/chair/dashboard/desk/upload-plagiarism-report/:id", checkChairAuth, u
   }
 });
 
+// Bulk DrillBit report upload: the chair uploads one ZIP per Track, checks
+// the preview, then confirms.
+const MAX_REPORT_ZIP_BYTES = 100 * 1024 * 1024;
+const MAX_REPORT_BYTES = 10 * 1024 * 1024;
+const REPORT_IMPORT_TTL_MS = 30 * 60 * 1000;
+// Previewed ZIPs waiting for confirmation, held by this server process.
+const pendingReportImports = new Map();
+
+function discardReportImport(importId) {
+  const pending = pendingReportImports.get(importId);
+  if (!pending) return;
+  pendingReportImports.delete(importId);
+  clearTimeout(pending.timer);
+  fs.promises.unlink(pending.zipPath).catch(() => {});
+}
+
+const reportZipUpload = multer({
+  storage: multer.diskStorage({ destination: os.tmpdir() }),
+  limits: { fileSize: MAX_REPORT_ZIP_BYTES, files: 1 },
+});
+
+// Matches each file in the ZIP to a paper of this Track by its Paper ID.
+function matchReports(entries, submissions) {
+  const byNumber = new Map(submissions.filter((s) => s.paper_number != null).map((s) => [Number(s.paper_number), s]));
+  const rows = entries.map((entry) => {
+    const paperNumber = paperNumberFromReportName(entry.baseName);
+    const submission = paperNumber === null ? null : byNumber.get(paperNumber);
+    let error = null;
+    if (!entry.baseName.toLowerCase().endsWith(".pdf")) error = "Not a PDF file.";
+    else if (entry.size > MAX_REPORT_BYTES) error = "Larger than 10 MB.";
+    else if (paperNumber === null) error = "No Paper ID found in the file name.";
+    else if (!submission) error = "No paper with this ID in the selected Track.";
+    return {
+      fileName: entry.fileName,
+      baseName: entry.baseName,
+      paperId: formatPaperId(paperNumber) || "—",
+      submissionId: submission?.submission_id || null,
+      title: submission?.title || "",
+      replaces: Boolean(submission?.plagiarism_report_public_id),
+      error,
+    };
+  });
+  const counts = {};
+  rows.filter((r) => !r.error).forEach((r) => (counts[r.submissionId] = (counts[r.submissionId] || 0) + 1));
+  rows.forEach((r) => {
+    if (!r.error && counts[r.submissionId] > 1) r.error = "More than one file for this paper. Keep only one.";
+  });
+  return rows;
+}
+
+app.post("/chair/dashboard/bulk-reports/:id", checkChairAuth, async (req, res) => {
+  const conferenceId = req.params.id;
+  const listUrl = `/chair/dashboard/view-submissions/${conferenceId}`;
+  const back = (message) => res.redirect(`${listUrl}?message=${encodeURIComponent(message)}`);
+  try {
+    if (!(await chairOwnsConference(req.user.email, conferenceId))) {
+      return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+    }
+    reportZipUpload.single("reports")(req, res, async (uploadErr) => {
+      let keepFile = false;
+      try {
+        if (uploadErr) return back(uploadErr.code === "LIMIT_FILE_SIZE" ? "The ZIP must not exceed 100 MB." : "The ZIP could not be uploaded.");
+        if (csrfRejectUnlessSkipped(req, res, listUrl)) return;
+        if (!req.file || path.extname(req.file.originalname).toLowerCase() !== ".zip") return back("Please choose a .zip file.");
+
+        const group = (await pool.query(
+          "select group_id, group_name from conference_groups where group_id::text = $1 and conference_id = $2",
+          [String(req.body.group_id || ""), conferenceId]
+        )).rows[0];
+        if (!group) return back("Please select a Track.");
+
+        let entries;
+        try {
+          entries = await readZip(req.file.path);
+        } catch (zipErr) {
+          console.error("Unreadable report ZIP:", zipErr.message);
+          return back("That ZIP file could not be read.");
+        }
+        if (entries.length === 0) return back("The ZIP is empty.");
+
+        const submissions = (await pool.query(
+          `select s.submission_id, s.paper_number, s.title, s.plagiarism_report_public_id
+           from submissions s join conference_tracks t on t.track_id = s.track_id
+           where s.conference_id = $1 and t.group_id = $2`,
+          [conferenceId, group.group_id]
+        )).rows;
+        const rows = matchReports(entries, submissions);
+
+        // One pending import per chair and conference.
+        for (const [id, pending] of pendingReportImports) {
+          if (pending.chair === req.user.email && pending.conferenceId === conferenceId) discardReportImport(id);
+        }
+        const importId = crypto.randomUUID();
+        const timer = setTimeout(() => discardReportImport(importId), REPORT_IMPORT_TTL_MS);
+        timer.unref();
+        pendingReportImports.set(importId, { chair: req.user.email, conferenceId, zipPath: req.file.path, rows, timer });
+        keepFile = true;
+
+        const conference = (await pool.query("select conference_id, title from conferences where conference_id = $1", [conferenceId])).rows[0];
+        return res.render("chair/bulk-reports-preview.ejs", {
+          user: req.user,
+          confdata: conference,
+          groupName: group.group_name,
+          rows,
+          validCount: rows.filter((r) => !r.error).length,
+          importId,
+        });
+      } catch (err) {
+        console.error("Error previewing bulk reports:", err);
+        return back("An unexpected error occurred while reading the ZIP.");
+      } finally {
+        if (!keepFile && req.file) await fs.promises.unlink(req.file.path).catch(() => {});
+      }
+    });
+  } catch (err) {
+    console.error("Error previewing bulk reports:", err);
+    return back("An unexpected error occurred while reading the ZIP.");
+  }
+});
+
+app.post("/chair/dashboard/bulk-reports/:id/confirm", checkChairAuth, async (req, res) => {
+  const conferenceId = req.params.id;
+  const listUrl = `/chair/dashboard/view-submissions/${conferenceId}`;
+  const back = (message) => res.redirect(`${listUrl}?message=${encodeURIComponent(message)}`);
+  try {
+    if (!(await chairOwnsConference(req.user.email, conferenceId))) {
+      return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+    }
+    const importId = String(req.body.import_id || "");
+    const pending = pendingReportImports.get(importId);
+    if (!pending || pending.chair !== req.user.email || pending.conferenceId !== conferenceId) {
+      return back("This preview has expired. Please upload the ZIP again.");
+    }
+    // Taken off the list first, so a double click cannot upload twice.
+    pendingReportImports.delete(importId);
+    clearTimeout(pending.timer);
+
+    const valid = pending.rows.filter((r) => !r.error);
+    let uploaded = 0;
+    const failed = [];
+    try {
+      // One file at a time, so only one report is held in memory.
+      for (const row of valid) {
+        try {
+          const entries = await readZip(pending.zipPath, { wanted: new Set([row.fileName]), maxEntryBytes: MAX_REPORT_BYTES });
+          const entry = entries.find((e) => e.fileName === row.fileName);
+          if (!entry?.data || entry.data.subarray(0, 4).toString("latin1") !== "%PDF") {
+            failed.push(`${row.paperId} (not a valid PDF)`);
+            continue;
+          }
+          const submission = (await pool.query(
+            "select primary_author, co_authors, plagiarism_report_public_id, plagiarism_report_resource_type from submissions where submission_id = $1 and conference_id = $2",
+            [row.submissionId, conferenceId]
+          )).rows[0];
+          if (!submission) {
+            failed.push(`${row.paperId} (paper no longer exists)`);
+            continue;
+          }
+          const result = await uploadBufferToCloudinary(entry.data, {
+            resource_type: "auto",
+            type: "private",
+            folder: "plagiarism-reports",
+            public_id: `${sanitizeCloudinaryIdSegment(req.user.user_id)}-${Date.now()}-${row.paperId}-DrillBit`,
+          });
+          await pool.query(
+            "update submissions set plagiarism_report_public_id = $1, plagiarism_report_resource_type = $2, plagiarism_report_format = $3 where submission_id = $4",
+            [result.public_id, result.resource_type, result.format, row.submissionId]
+          );
+          uploaded++;
+          await deleteSupersededCloudinaryAsset({
+            publicId: submission.plagiarism_report_public_id,
+            resourceType: submission.plagiarism_report_resource_type,
+            type: "private",
+          });
+          await invalidateConferenceSubmissionCache([submission.primary_author, ...(submission.co_authors || [])], conferenceId);
+        } catch (fileErr) {
+          console.error(`Error uploading report for paper ${row.paperId}:`, fileErr);
+          failed.push(`${row.paperId} (upload failed)`);
+        }
+      }
+    } finally {
+      await fs.promises.unlink(pending.zipPath).catch(() => {});
+    }
+    return back(`${uploaded} report(s) uploaded.${failed.length ? ` Failed: ${failed.join(", ")}.` : ""}`);
+  } catch (err) {
+    console.error("Error uploading bulk reports:", err);
+    return back("An unexpected error occurred while uploading the reports.");
+  }
+});
+
 // Streams every submission currently awaiting desk review (same query as
 // the page itself) into a single .zip, fetched one at a time from
 // Cloudinary via a short-lived signed URL (the stored file is private) and
@@ -3523,6 +3719,14 @@ app.get("/conference/:id",checkAuth,async(req,res)=>{
       [registeredSubmissionIds]
     );
     registrationResult.rows.forEach((r) => { registrationBySubmission[r.submission_id] = r; });
+    const coAuthorDetails = await pool.query(
+      "select * from registration_co_authors where submission_id = ANY($1) order by email",
+      [registeredSubmissionIds]
+    );
+    coAuthorDetails.rows.forEach((c) => {
+      const registration = registrationBySubmission[c.submission_id];
+      if (registration) (registration.coAuthorDetails ||= []).push(c);
+    });
   }
 
   // Certificate availability, shown (as a Download Certificate button, or
@@ -9478,6 +9682,9 @@ app.get("/submission/final-camera-ready/primary-author/:id", checkAuth, async (r
     if(submission.submission_status === "Presentation Completed") {
       return res.redirect("/dashboard?message=You have already submitted your Final Camera Ready Paper and your Presentation is also over.")
     }
+    if (!CAMERA_READY_ALLOWED_STATUSES.includes(submission.submission_status)) {
+      return res.redirect("/dashboard?message=The camera-ready paper can only be submitted once your paper has been accepted.");
+    }
 
     // 7b. Every published round's meta-reviewer recommendation and chair
     // decision (migration 040) - "Round 1", "Round 2", etc. below, so a
@@ -9504,10 +9711,94 @@ app.get("/submission/final-camera-ready/primary-author/:id", checkAuth, async (r
   }
 });
 
+// A camera-ready paper can only be submitted for an accepted paper.
+const CAMERA_READY_ALLOWED_STATUSES = [
+  "Accepted for Oral Presentation",
+  "Accepted for Poster Presentation",
+];
+
 const REGISTRATION_STATUSES = [
   "Submitted Final Camera Ready Paper for Oral Presentation",
   "Submitted Final Camera Ready Paper for Poster Presentation",
 ];
+
+const MAX_BIO_WORDS = 100;
+const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const MAX_PPT_BYTES = 25 * 1024 * 1024;
+const MAX_PHOTO_BYTES = 1.5 * 1024 * 1024;
+// "1 to 2 minutes", with half a second of slack for encoder rounding.
+const MIN_VIDEO_SECONDS = 59.5;
+const MAX_VIDEO_SECONDS = 120.5;
+
+// Written to disk rather than memory: a video can be 100 MB.
+const registrationUpload = multer({
+  storage: multer.diskStorage({ destination: os.tmpdir() }),
+  limits: { fileSize: MAX_VIDEO_BYTES, files: 60, fields: 100, fieldSize: 16 * 1024 },
+});
+
+// The submission's co-authors with their account names, in submission order.
+async function loadCoAuthors(submission) {
+  const emails = [...new Set((submission.co_authors || []).map((e) => String(e).trim()).filter(Boolean))]
+    .filter((e) => e.toLowerCase() !== String(submission.primary_author).toLowerCase());
+  if (emails.length === 0) return [];
+  const result = await pool.query("select email, name from users where lower(email) = ANY($1)", [emails.map((e) => e.toLowerCase())]);
+  const names = Object.fromEntries(result.rows.map((u) => [u.email.toLowerCase(), u.name]));
+  return emails.map((email) => ({ email, name: names[email.toLowerCase()] || "" }));
+}
+
+async function fileStartsWith(filePath, bytes) {
+  const handle = await fs.promises.open(filePath, "r");
+  try {
+    const head = Buffer.alloc(bytes.length);
+    await handle.read(head, 0, bytes.length, 0);
+    return head.equals(Buffer.from(bytes));
+  } finally {
+    await handle.close();
+  }
+}
+
+// Returns an error message for the first invalid input, or null.
+async function validateRegistration({ submission, body, files, coAuthors }) {
+  if (!["Online", "Offline"].includes(body.mode_of_presentation)) return "Please select a valid mode of presentation.";
+  const offline = String(body.attending_offline ?? "").trim();
+  if (!/^\d{1,3}$/.test(offline)) return "Please enter a valid number of authors attending offline.";
+
+  const video = files.video;
+  if (!video) return "Please upload your presentation video.";
+  if (path.extname(video.originalname).toLowerCase() !== ".mp4") return "The video must be an MP4 file.";
+  const seconds = await getMp4DurationSeconds(video.path);
+  if (seconds === null) return "We could not read the video's length. Please export it again as a standard MP4.";
+  if (seconds < MIN_VIDEO_SECONDS || seconds > MAX_VIDEO_SECONDS) {
+    const total = Math.round(seconds);
+    return `The video must be between 1 and 2 minutes long. Yours is ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}.`;
+  }
+
+  const ppt = files.ppt;
+  if (!ppt && submission.submission_status === "Submitted Final Camera Ready Paper for Oral Presentation") {
+    return "Please upload your PPT - it is mandatory for Oral Presentation.";
+  }
+  if (ppt) {
+    if (path.extname(ppt.originalname).toLowerCase() !== ".pptx" || !(await fileStartsWith(ppt.path, [0x50, 0x4b, 0x03, 0x04]))) {
+      return "The presentation must be a .pptx file.";
+    }
+    if (ppt.size > MAX_PPT_BYTES) return "The PPT must not exceed 25 MB.";
+  }
+
+  for (let i = 0; i < coAuthors.length; i++) {
+    const who = coAuthors[i].name || coAuthors[i].email;
+    const bio = String(body[`bio_${i}`] || "").trim();
+    if (!bio) return `Please enter a short bio for ${who}.`;
+    if (bio.split(/\s+/).length > MAX_BIO_WORDS) return `The bio for ${who} must not exceed ${MAX_BIO_WORDS} words.`;
+    const photo = files[`photo_${i}`];
+    if (!photo) return `Please upload a photograph of ${who}.`;
+    if (photo.size > MAX_PHOTO_BYTES) return `The photograph of ${who} must not exceed 1.5 MB.`;
+    const ext = path.extname(photo.originalname).toLowerCase();
+    const isPng = ext === ".png" && (await fileStartsWith(photo.path, [0x89, 0x50, 0x4e, 0x47]));
+    const isJpeg = [".jpg", ".jpeg"].includes(ext) && (await fileStartsWith(photo.path, [0xff, 0xd8, 0xff]));
+    if (!isPng && !isJpeg) return `The photograph of ${who} must be a PNG, JPG or JPEG image.`;
+  }
+  return null;
+}
 
 // Shared by both routes below: loads the submission, checks the requester
 // may act on it, and checks it's actually at a registration-eligible
@@ -9580,6 +9871,8 @@ app.get("/submission/register/:id", checkAuth, async (req, res) => {
     return res.render("registration.ejs", {
       user: req.user,
       submission,
+      coAuthors: await loadCoAuthors(submission),
+      maxBioWords: MAX_BIO_WORDS,
       conferenceTitle: conferenceResult.rows[0]?.title || "",
       primaryAuthorFormatted: formatAuthor(submission.primary_author),
       coAuthorsFormatted: (submission.co_authors || []).map(formatAuthor).join(", ") || "None",
@@ -9592,49 +9885,102 @@ app.get("/submission/register/:id", checkAuth, async (req, res) => {
 });
 
 app.post("/submission/register/:id", checkAuth, async (req, res) => {
+  const formUrl = `/submission/register/${req.params.id}`;
+  const back = (message) => res.redirect(`${formUrl}?message=${encodeURIComponent(message)}`);
   try {
+    // Checked before the upload is read, so nobody else can send large files.
     const submission = await loadRegistrationEligibleSubmission(req, res);
     if (!submission) return;
-
-    const { mode_of_presentation, attending_offline, link_to_video, ppt_link } = req.body;
-
-    if (!["Online", "Offline"].includes(mode_of_presentation)) {
-      return res.redirect(`/submission/register/${req.params.id}?message=Please select a valid mode of presentation.`);
-    }
-    const attendingOfflineCount = Number(attending_offline);
-    if (!Number.isInteger(attendingOfflineCount) || attendingOfflineCount < 0) {
-      return res.redirect(`/submission/register/${req.params.id}?message=Please enter a valid number of authors attending offline.`);
-    }
-    const videoLink = String(link_to_video || "").trim();
-    if (!videoLink) {
-      return res.redirect(`/submission/register/${req.params.id}?message=Please provide the link to your video.`);
-    }
-    const pptLink = String(ppt_link || "").trim();
-    // Mandatory for Oral Presentation - advisory only (not a DB constraint,
-    // matching link_to_video's own nullable column) so this is the actual
-    // enforcement, not just the form's notice text.
-    if (submission.submission_status === "Submitted Final Camera Ready Paper for Oral Presentation" && !pptLink) {
-      return res.redirect(`/submission/register/${req.params.id}?message=Please provide the link to your PPT - it is mandatory for Oral Presentation.`);
+    const existing = await pool.query("select 1 from registration where submission_id = $1", [req.params.id]);
+    if (existing.rows.length > 0) {
+      return res.redirect(`${postActionRedirect(submission.conference_id)}?message=This submission has already been registered.`);
     }
 
-    try {
-      await pool.query(
-        "insert into registration (conference_id, submission_id, mode_of_presentation, link_to_video, attending_offline, ppt_link) values ($1,$2,$3,$4,$5,$6)",
-        [submission.conference_id, submission.submission_id, mode_of_presentation, videoLink, attendingOfflineCount, pptLink || null]
-      );
-    } catch (insertErr) {
-      if (insertErr.code === "23505") {
-        // Unique constraint on submission_id - someone else (or a double
-        // submit) already registered this one between the check above and now.
-        return res.redirect(`${postActionRedirect(submission.conference_id)}?message=This submission has already been registered.`);
+    registrationUpload.any()(req, res, async (uploadErr) => {
+      const driveIds = [];
+      const photoIds = [];
+      let saved = false;
+      try {
+        if (uploadErr) {
+          return back(uploadErr.code === "LIMIT_FILE_SIZE" ? "The video must not exceed 100 MB." : "The upload could not be read. Please try again.");
+        }
+        if (csrfRejectUnlessSkipped(req, res, formUrl)) return;
+
+        const files = Object.fromEntries((req.files || []).map((f) => [f.fieldname, f]));
+        const coAuthors = await loadCoAuthors(submission);
+        const problem = await validateRegistration({ submission, body: req.body || {}, files, coAuthors });
+        if (problem) return back(problem);
+        if (!isDriveConfigured()) {
+          console.error("Google Drive is not configured; registration uploads are unavailable.");
+          return back("File upload is temporarily unavailable. Please contact the conference team.");
+        }
+
+        const paperId = formatPaperId(submission.paper_number) || submission.submission_id;
+        const video = await uploadToDrive({ filePath: files.video.path, name: `${paperId}_Video.mp4`, mimeType: "video/mp4", kind: "video" });
+        driveIds.push(video.id);
+        let ppt = null;
+        if (files.ppt) {
+          ppt = await uploadToDrive({
+            filePath: files.ppt.path,
+            name: `${paperId}_PPT.pptx`,
+            mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            kind: "ppt",
+          });
+          driveIds.push(ppt.id);
+        }
+
+        const people = [];
+        for (let i = 0; i < coAuthors.length; i++) {
+          const photo = await uploadBufferToCloudinary(await fs.promises.readFile(files[`photo_${i}`].path), {
+            resource_type: "image",
+            folder: "co-author-photos",
+            public_id: `${submission.submission_id}-${i}-${Date.now()}`,
+          });
+          photoIds.push(photo.public_id);
+          people.push({ ...coAuthors[i], bio: String(req.body[`bio_${i}`]).trim(), photoUrl: photo.secure_url, photoId: photo.public_id });
+        }
+
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          await client.query(
+            "insert into registration (conference_id, submission_id, mode_of_presentation, link_to_video, attending_offline, ppt_link) values ($1,$2,$3,$4,$5,$6)",
+            [submission.conference_id, submission.submission_id, req.body.mode_of_presentation, video.link, Number(req.body.attending_offline), ppt?.link || null]
+          );
+          for (const person of people) {
+            await client.query(
+              "insert into registration_co_authors (submission_id, email, name, bio, photo_url, photo_public_id) values ($1,$2,$3,$4,$5,$6)",
+              [submission.submission_id, person.email, person.name || null, person.bio, person.photoUrl, person.photoId]
+            );
+          }
+          await client.query("COMMIT");
+          saved = true;
+        } catch (txErr) {
+          await client.query("ROLLBACK");
+          if (txErr.code === "23505") {
+            return res.redirect(`${postActionRedirect(submission.conference_id)}?message=This submission has already been registered.`);
+          }
+          throw txErr;
+        } finally {
+          client.release();
+        }
+
+        return res.redirect(`/conference/${submission.conference_id}?message=Registration submitted successfully!`);
+      } catch (err) {
+        console.error("Error submitting registration:", err);
+        return back("An unexpected error occurred. Please try again.");
+      } finally {
+        // Nothing uploaded is kept unless the registration was saved.
+        if (!saved) {
+          await Promise.all(driveIds.map(deleteDriveFile));
+          await Promise.all(photoIds.map((publicId) => deleteSupersededCloudinaryAsset({ publicId, resourceType: "image", type: "upload" })));
+        }
+        await Promise.all((req.files || []).map((f) => fs.promises.unlink(f.path).catch(() => {})));
       }
-      throw insertErr;
-    }
-
-    return res.redirect(`/conference/${submission.conference_id}?message=Registration submitted successfully!`);
+    });
   } catch (err) {
     console.error("Error submitting registration:", err);
-    return res.redirect(`/submission/register/${req.params.id}?message=An unexpected error occurred. Please try again.`);
+    return back("An unexpected error occurred. Please try again.");
   }
 });
 
@@ -9780,7 +10126,7 @@ app.post("/final-camera-ready-submission", checkAuth, (req, res) => {
       if (!finalOwnerRow || finalOwnerRow.primary_author !== req.user.email) {
         return res.redirect(`${postActionRedirect(confid)}?message=You are not authorized to submit a camera-ready paper for this submission.`);
       }
-      if (["Submitted for Review", "Rejected", "Submitted Final Camera Ready Paper", "Presentation Completed"].includes(finalOwnerRow.submission_status)) {
+      if (!CAMERA_READY_ALLOWED_STATUSES.includes(finalOwnerRow.submission_status)) {
         return res.redirect(`${postActionRedirect(confid)}?message=Camera-ready paper cannot be submitted at the current submission status.`);
       }
 
@@ -10432,7 +10778,15 @@ async function loadRegistrationsDashboardData(conferenceId) {
   const nameByEmail = Object.fromEntries(usersResult.rows.map((u) => [u.email, u.name]));
   const formatNameEmail = (email) => (nameByEmail[email] ? `${nameByEmail[email]} (${email})` : email);
 
+  const detailsResult = await pool.query(
+    "select * from registration_co_authors where submission_id = ANY($1) order by email",
+    [submissionsResult.rows.map((s) => s.submission_id)]
+  );
+  const detailsBySubmission = {};
+  detailsResult.rows.forEach((d) => (detailsBySubmission[d.submission_id] ||= []).push(d));
+
   const rows = submissionsResult.rows.map((s) => ({
+    coAuthorDetails: detailsBySubmission[s.submission_id] || [],
     submissionId: s.submission_id,
     paperId: formatPaperId(s.paper_number) || "—",
     title: s.title,
@@ -10502,6 +10856,7 @@ app.get("/chair/dashboard/registrations/:id/export", checkChairAuth, conferenceO
       { header: "Mode of Presentation", key: "modeOfPresentation", width: 20 },
       { header: "Attending Offline", key: "attendingOffline", width: 16 },
       { header: "Link to Video", key: "linkToVideo", width: 40 },
+      { header: "Link to PPT", key: "pptLink", width: 40 },
     ];
     sheet.getRow(1).font = { bold: true };
 
@@ -10516,7 +10871,31 @@ app.get("/chair/dashboard/registrations/:id/export", checkChairAuth, conferenceO
         modeOfPresentation: row.modeOfPresentation || "",
         attendingOffline: row.attendingOffline ?? "",
         linkToVideo: row.linkToVideo || "",
+        pptLink: row.pptLink || "",
       });
+    }
+
+    const coAuthorSheet = workbook.addWorksheet("Co-Author Details");
+    coAuthorSheet.columns = [
+      { header: "Paper ID", key: "paperId", width: 12 },
+      { header: "Title", key: "title", width: 40 },
+      { header: "Co-Author Name", key: "name", width: 28 },
+      { header: "Co-Author Email", key: "email", width: 32 },
+      { header: "Short Bio", key: "bio", width: 70 },
+      { header: "Photograph", key: "photo", width: 60 },
+    ];
+    coAuthorSheet.getRow(1).font = { bold: true };
+    for (const row of data.rows) {
+      for (const person of row.coAuthorDetails) {
+        coAuthorSheet.addRow({
+          paperId: row.paperId,
+          title: row.title,
+          name: person.name || "",
+          email: person.email,
+          bio: person.bio,
+          photo: person.photo_url,
+        });
+      }
     }
 
     const fileName = `registrations-${data.conference.conference_id}.xlsx`;

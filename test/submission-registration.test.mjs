@@ -23,13 +23,30 @@ const token = jwt.sign({ typ: "access", email: authorEmail, name: "Author", user
 const headers = { Authorization: `Bearer ${token}` };
 
 const get = (path) => fetch(base + path, { headers, redirect: "manual" });
-const post = (path, body) =>
-  fetch(base + path, {
-    method: "POST",
-    redirect: "manual",
-    headers: { ...headers, "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams(body),
-  });
+
+// The smallest MP4 the length check accepts: ftyp + moov/mvhd.
+function mp4(seconds) {
+  const box = (type, body) => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(8 + body.length, 0);
+    head.write(type, 4, "latin1");
+    return Buffer.concat([head, body]);
+  };
+  const mvhd = Buffer.alloc(100);
+  mvhd.writeUInt32BE(1000, 12); // timescale
+  mvhd.writeUInt32BE(seconds * 1000, 16);
+  return Buffer.concat([box("ftyp", Buffer.from("isom0000")), box("moov", box("mvhd", mvhd))]);
+}
+const pptx = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]);
+
+// Sends the multipart form. `video` is its length in seconds, or null for none.
+const post = (path, fields, { video = 90, ppt = false } = {}) => {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.append(key, value);
+  if (video !== null) form.append("video", new Blob([mp4(video)]), "talk.mp4");
+  if (ppt) form.append("ppt", new Blob([pptx]), "slides.pptx");
+  return fetch(base + path, { method: "POST", redirect: "manual", headers, body: form });
+};
 const loc = (res) => decodeURIComponent(res.headers.get("location") || "");
 
 const createdConferences = [];
@@ -75,25 +92,23 @@ test("full registration flow: form renders, submits, saves, and then disables it
   assert.ok(formHtml.includes("0003"), "paper id shown, zero-padded");
   assert.ok(formHtml.includes('name="mode_of_presentation"'));
   assert.ok(formHtml.includes('name="attending_offline"'));
-  assert.ok(formHtml.includes('name="link_to_video"'));
-  assert.ok(formHtml.includes('name="ppt_link"'));
+  assert.ok(formHtml.includes('name="video"'));
+  assert.ok(formHtml.includes('name="ppt"'));
   assert.ok(formHtml.includes("Mandatory for Oral Presentation"));
-  assert.ok(formHtml.includes("Are you sure you want to submit the entered details?"), "confirmation prompt text");
+  assert.ok(formHtml.includes("cannot be edited"), "the no-editing notice");
 
   const submitRes = await post(`/submission/register/${submissionId}`, {
     mode_of_presentation: "Offline",
     attending_offline: "2",
-    link_to_video: "https://drive.google.com/file/d/abc123",
-    ppt_link: "https://drive.google.com/file/d/ppt123",
-  });
+  }, { ppt: true });
   assert.equal(submitRes.status, 302);
   assert.equal(loc(submitRes), `/conference/${conferenceId}?message=Registration submitted successfully!`);
 
   const row = (await pool.query("select * from registration where submission_id = $1", [submissionId])).rows[0];
   assert.equal(row.mode_of_presentation, "Offline");
   assert.equal(row.attending_offline, 2);
-  assert.equal(row.link_to_video, "https://drive.google.com/file/d/abc123");
-  assert.equal(row.ppt_link, "https://drive.google.com/file/d/ppt123");
+  assert.match(row.link_to_video, /test-video-/);
+  assert.match(row.ppt_link, /test-ppt-/);
 
   // The route is now disabled for this submission - both GET and POST.
   const getAfter = await get(`/submission/register/${submissionId}`);
@@ -102,9 +117,7 @@ test("full registration flow: form renders, submits, saves, and then disables it
   const postAfter = await post(`/submission/register/${submissionId}`, {
     mode_of_presentation: "Online",
     attending_offline: "0",
-    link_to_video: "https://drive.google.com/file/d/xyz",
-    ppt_link: "https://drive.google.com/file/d/ppt-xyz",
-  });
+  }, { ppt: true });
   assert.match(loc(postAfter), /already been registered/);
 
   const rowCount = (await pool.query("select count(*) from registration where submission_id = $1", [submissionId])).rows[0].count;
@@ -115,17 +128,16 @@ test("full registration flow: form renders, submits, saves, and then disables it
   assert.ok(confHtml.includes(">Registered<"), "button should read Registered, not Register");
   assert.ok(confHtml.includes("Mode of Presentation:</strong> Offline"));
   assert.ok(confHtml.includes("Number of Authors attending Offline:</strong> 2"));
-  assert.ok(confHtml.includes("https://drive.google.com/file/d/abc123"));
-  assert.ok(confHtml.includes("https://drive.google.com/file/d/ppt123"), "the PPT link should also be shown");
+  assert.ok(confHtml.includes(row.link_to_video));
+  assert.ok(confHtml.includes(row.ppt_link), "the PPT link should also be shown");
 });
 
-test("POST rejects registering an Oral Presentation submission with no PPT link, without writing a row", async () => {
+test("POST rejects registering an Oral Presentation submission with no PPT, without writing a row", async () => {
   const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Oral Presentation");
 
   const res = await post(`/submission/register/${submissionId}`, {
     mode_of_presentation: "Online",
     attending_offline: "0",
-    link_to_video: "https://drive.google.com/file/d/no-ppt",
   });
   assert.match(loc(res), /PPT.*mandatory for Oral Presentation/);
 
@@ -139,7 +151,6 @@ test("a Poster Presentation submission can register with no PPT link", async () 
   const res = await post(`/submission/register/${submissionId}`, {
     mode_of_presentation: "Online",
     attending_offline: "0",
-    link_to_video: "https://drive.google.com/file/d/no-ppt-poster",
   });
   assert.doesNotMatch(loc(res), /PPT/);
 
@@ -156,7 +167,6 @@ test("My Submissions shows the Link for Online Attendees for online poster/oral 
   await post(`/submission/register/${onlinePoster.submissionId}`, {
     mode_of_presentation: "Online",
     attending_offline: "0",
-    link_to_video: "https://drive.google.com/file/d/online-poster",
   });
 
   const onlineHtml = await (await get(`/conference/${onlinePoster.conferenceId}`)).text();
@@ -171,7 +181,6 @@ test("My Submissions shows the Link for Online Attendees for online poster/oral 
   await post(`/submission/register/${offlinePoster.submissionId}`, {
     mode_of_presentation: "Offline",
     attending_offline: "1",
-    link_to_video: "https://drive.google.com/file/d/offline-poster",
   });
   const offlineHtml = await (await get(`/conference/${offlinePoster.conferenceId}`)).text();
   assert.ok(!offlineHtml.includes("Link for Online Attendees"), "an offline registration must not show the vc_link");
@@ -193,9 +202,7 @@ test("My Submissions shows the Link for Online Attendees for online poster/oral 
   await post(`/submission/register/${onlineOral.submissionId}`, {
     mode_of_presentation: "Online",
     attending_offline: "0",
-    link_to_video: "https://drive.google.com/file/d/online-oral",
-    ppt_link: "https://drive.google.com/file/d/ppt-online-oral",
-  });
+  }, { ppt: true });
   const oralHtml = await (await get(`/conference/${onlineOral.conferenceId}`)).text();
   assert.ok(oralHtml.includes("Link for Online Attendees"), "an online oral registration must show its subject area's vc_link");
   assert.ok(oralHtml.includes("https://meet.example.com/online-oral-room"));
@@ -210,29 +217,28 @@ test("My Submissions shows the Link for Online Attendees for online poster/oral 
   await post(`/submission/register/${offlineOral.submissionId}`, {
     mode_of_presentation: "Offline",
     attending_offline: "2",
-    link_to_video: "https://drive.google.com/file/d/offline-oral",
-    ppt_link: "https://drive.google.com/file/d/ppt-offline-oral",
-  });
+  }, { ppt: true });
   const offlineOralHtml = await (await get(`/conference/${offlineOral.conferenceId}`)).text();
   assert.ok(!offlineOralHtml.includes("Link for Online Attendees"), "an offline oral registration must not show the vc_link even though the track has one");
 });
 
-test("POST rejects an invalid mode of presentation and a missing video link, without writing a row", async () => {
+test("POST rejects an invalid mode of presentation, a missing video and a wrong video length, without writing a row", async () => {
   const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Poster Presentation");
 
   const badMode = await post(`/submission/register/${submissionId}`, {
     mode_of_presentation: "Hybrid",
     attending_offline: "1",
-    link_to_video: "https://drive.google.com/file/d/abc",
   });
   assert.match(loc(badMode), /valid mode of presentation/);
 
-  const missingVideo = await post(`/submission/register/${submissionId}`, {
-    mode_of_presentation: "Online",
-    attending_offline: "1",
-    link_to_video: "",
-  });
-  assert.match(loc(missingVideo), /link to your video/);
+  const fields = { mode_of_presentation: "Online", attending_offline: "1" };
+  const missingVideo = await post(`/submission/register/${submissionId}`, fields, { video: null });
+  assert.match(loc(missingVideo), /upload your presentation video/);
+
+  for (const seconds of [30, 180]) {
+    const wrongLength = await post(`/submission/register/${submissionId}`, fields, { video: seconds });
+    assert.match(loc(wrongLength), /between 1 and 2 minutes/);
+  }
 
   const rowCount = (await pool.query("select count(*) from registration where submission_id = $1", [submissionId])).rows[0].count;
   assert.equal(Number(rowCount), 0);
@@ -256,7 +262,6 @@ test("GET and POST /submission/register/:id are blocked once the conference's re
   const postRes = await post(`/submission/register/${submissionId}`, {
     mode_of_presentation: "Online",
     attending_offline: "0",
-    link_to_video: "https://drive.google.com/file/d/past-deadline",
   });
   assert.match(loc(postRes), /registration deadline for this conference has passed/);
 

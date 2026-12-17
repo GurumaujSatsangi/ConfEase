@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DEI CMT</title>
+
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="shortcut icon" href="/dei_logo.png" type="image/x-icon" />
+  </head>
+  <body>
+    <%- include('../partials/dashboard/header') %>
+
+    <div class="container">
+      <h4>DrillBit Reports - Preview</h4>
+      <h6>Conference: <%= confdata.title %></h6>
+      <h6>Track: <%= groupName %></h6>
+      <p class="text-muted">Files with a problem will <b>not</b> be uploaded.</p>
+
+      <div class="mb-3">
+        <span class="badge bg-success me-2"><%= validCount %> ready to upload</span>
+        <span class="badge bg-danger"><%= rows.length - validCount %> with problems</span>
+      </div>
+
+      <div class="table-responsive mb-3">
+        <table class="table table-bordered table-sm align-middle">
+          <thead class="table-light">
+            <tr>
+              <th>File</th>
+              <th>Paper ID</th>
+              <th>Paper Title</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <% rows.forEach(function(row) { %>
+              <tr class="<%= row.error ? 'table-danger' : '' %>">
+                <td><%= row.baseName %></td>
+                <td><%= row.paperId %></td>
+                <td><%= row.title || '—' %></td>
+                <td>
+                  <% if (row.error) { %>
+                    <span class="text-danger"><%= row.error %></span>
+                  <% } else if (row.replaces) { %>
+                    <span class="text-warning">Will replace the existing report</span>
+                  <% } else { %>
+                    <span class="text-success">Ready</span>
+                  <% } %>
+                </td>
+              </tr>
+            <% }); %>
+          </tbody>
+        </table>
+      </div>
+
+      <% if (validCount > 0) { %>
+        <form method="post" action="/chair/dashboard/bulk-reports/<%= confdata.conference_id %>/confirm"
+              onsubmit="this.querySelector('button').disabled = true; this.querySelector('button').textContent = 'Uploading…';">
+          <input type="hidden" name="import_id" value="<%= importId %>">
+          <button type="submit" class="btn btn-primary">Confirm Upload (<%= validCount %> report<%= validCount === 1 ? '' : 's' %>)</button>
+          <a href="/chair/dashboard/view-submissions/<%= confdata.conference_id %>" class="btn btn-secondary">Cancel</a>
+        </form>
+      <% } else { %>
+        <p class="text-danger">There is nothing to upload. Please fix the file names and try again.</p>
+        <a href="/chair/dashboard/view-submissions/<%= confdata.conference_id %>" class="btn btn-secondary">Back</a>
+      <% } %>
+    </div>
+  </body>
+</html>

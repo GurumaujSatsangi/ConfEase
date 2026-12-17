@@ -13,6 +13,11 @@
       <h4>Conference Registration</h4>
       <hr />
 
+      <div class="alert alert-warning" role="alert">
+        <strong>Please review your details carefully before submitting.</strong>
+        Once your registration is submitted, this information cannot be edited.
+      </div>
+
       <table class="table table-bordered">
         <tr>
           <th>Paper ID</th>
@@ -28,7 +33,7 @@
         </tr>
       </table>
 
-      <form id="registrationForm" action="/submission/register/<%= submission.submission_id %>" method="POST">
+      <form id="registrationForm" action="/submission/register/<%= submission.submission_id %>" method="POST" enctype="multipart/form-data">
         <div class="mb-3">
           <label class="form-label d-block">Mode of Presentation <span class="text-danger">*</span></label>
           <div class="form-check form-check-inline">
@@ -43,20 +48,50 @@
 
         <div class="mb-3">
           <label for="attendingOffline" class="form-label">Number of Authors attending Offline <span class="text-danger">*</span></label>
-          <input type="number" min="0" step="1" class="form-control" name="attending_offline" id="attendingOffline" required>
+          <input type="number" min="0" max="999" step="1" class="form-control" name="attending_offline" id="attendingOffline" required>
         </div>
 
         <div class="mb-3">
-          <label for="linkToVideo" class="form-label">Link to Video <span class="text-danger">*</span></label>
-          <input type="url" class="form-control" name="link_to_video" id="linkToVideo" required>
-          <small class="form-text text-muted">Google Drive Link to a video presenting your paper/poster. Ensure the file has open access.</small>
+          <label for="video" class="form-label">Presentation Video <span class="text-danger">*</span></label>
+          <input type="file" class="form-control" name="video" id="video" accept=".mp4,video/mp4" required>
+          <small class="form-text text-muted">A video presenting your paper/poster. MP4 only, <strong>1 to 2 minutes long</strong>, up to 100 MB.</small>
         </div>
 
         <div class="mb-3">
-          <label for="pptLink" class="form-label">Link to PPT</label>
-          <input type="url" class="form-control" name="ppt_link" id="pptLink">
-          <small class="form-text text-muted">Google Drive Link to your presentation in <strong>.pptx</strong> format. Ensure the file has open access. <strong>Mandatory for Oral Presentation.</strong></small>
+          <label for="ppt" class="form-label">Presentation (PPT)</label>
+          <input type="file" class="form-control" name="ppt" id="ppt" accept=".pptx">
+          <small class="form-text text-muted">.pptx only, up to 25 MB. <strong>Mandatory for Oral Presentation.</strong></small>
         </div>
+
+        <% if (coAuthors.length > 0) { %>
+          <h5 class="mt-4">Co-Author Details</h5>
+          <p class="text-muted">A short bio (up to <%= maxBioWords %> words) and a photograph (PNG, JPG or JPEG, up to 1.5 MB) are required for every co-author.</p>
+          <div class="table-responsive">
+            <table class="table table-bordered align-middle">
+              <thead class="table-light">
+                <tr>
+                  <th>Name</th>
+                  <th>Email</th>
+                  <th style="min-width:280px;">Short Bio <span class="text-danger">*</span></th>
+                  <th style="min-width:220px;">Photograph <span class="text-danger">*</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                <% coAuthors.forEach(function (person, i) { %>
+                  <tr>
+                    <td><%= person.name || '—' %></td>
+                    <td><%= person.email %></td>
+                    <td>
+                      <textarea class="form-control co-author-bio" name="bio_<%= i %>" rows="3" required></textarea>
+                      <small class="form-text text-muted bio-count">0 / <%= maxBioWords %> words</small>
+                    </td>
+                    <td><input type="file" class="form-control co-author-photo" name="photo_<%= i %>" accept=".png,.jpg,.jpeg" required></td>
+                  </tr>
+                <% }); %>
+              </tbody>
+            </table>
+          </div>
+        <% } %>
 
         <button type="submit" class="btn btn-primary">Submit</button>
       </form>
@@ -68,30 +103,77 @@
       (function () {
         const form = document.getElementById('registrationForm');
         const isOralPresentation = <%- submission.submission_status === 'Submitted Final Camera Ready Paper for Oral Presentation' ? 'true' : 'false' %>;
-        form.addEventListener('submit', function (e) {
+        const maxBioWords = <%= maxBioWords %>;
+        const MB = 1024 * 1024;
+        const words = (text) => text.trim().split(/\s+/).filter(Boolean).length;
+
+        document.querySelectorAll('.co-author-bio').forEach(function (box) {
+          box.addEventListener('input', function () {
+            const counter = box.parentElement.querySelector('.bio-count');
+            counter.textContent = words(box.value) + ' / ' + maxBioWords + ' words';
+            counter.classList.toggle('text-danger', words(box.value) > maxBioWords);
+          });
+        });
+
+        // Length in seconds, or null if this browser cannot read it (the
+        // server checks it again in every case).
+        function videoSeconds(file) {
+          return new Promise(function (resolve) {
+            const player = document.createElement('video');
+            const url = URL.createObjectURL(file);
+            const done = function (value) { URL.revokeObjectURL(url); resolve(value); };
+            player.preload = 'metadata';
+            player.onloadedmetadata = function () { done(Number.isFinite(player.duration) ? player.duration : null); };
+            player.onerror = function () { done(null); };
+            setTimeout(function () { done(null); }, 5000);
+            player.src = url;
+          });
+        }
+
+        async function findProblem() {
+          const video = document.getElementById('video').files[0];
+          const ppt = document.getElementById('ppt').files[0];
+          if (video.size > 100 * MB) return 'The video must not exceed 100 MB.';
+          const seconds = await videoSeconds(video);
+          if (seconds !== null && (seconds < 59.5 || seconds > 120.5)) return 'The video must be between 1 and 2 minutes long.';
+          if (isOralPresentation && !ppt) return 'The PPT is mandatory for Oral Presentation.';
+          if (ppt && ppt.size > 25 * MB) return 'The PPT must not exceed 25 MB.';
+          for (const box of document.querySelectorAll('.co-author-bio')) {
+            if (words(box.value) > maxBioWords) return 'Each bio must be ' + maxBioWords + ' words or fewer.';
+          }
+          for (const input of document.querySelectorAll('.co-author-photo')) {
+            if (input.files[0].size > 1.5 * MB) return 'Each photograph must not exceed 1.5 MB.';
+          }
+          return null;
+        }
+
+        form.addEventListener('submit', async function (e) {
           e.preventDefault();
 
-          if (isOralPresentation && !document.getElementById('pptLink').value.trim()) {
-            Swal.fire({
-              icon: 'warning',
-              title: 'PPT Link Required',
-              text: 'The Link to PPT is mandatory for Oral Presentation.',
-            });
+          const problem = await findProblem();
+          if (problem) {
+            Swal.fire({ icon: 'warning', title: 'Please check your details', text: problem });
             return;
           }
 
-          Swal.fire({
-            icon: 'question',
+          const result = await Swal.fire({
+            icon: 'warning',
             title: 'Confirm Submission',
-            text: 'Are you sure you want to submit the entered details?',
+            text: 'Please make sure everything is correct. You cannot edit these details after submitting.',
             showCancelButton: true,
             confirmButtonText: 'Yes, Submit',
-            cancelButtonText: 'Cancel',
-          }).then(function (result) {
-            if (result.isConfirmed) {
-              form.submit();
-            }
+            cancelButtonText: 'Review Again',
           });
+          if (result.isConfirmed) {
+            Swal.fire({
+              title: 'Uploading…',
+              text: 'This can take a few minutes. Please keep this page open.',
+              allowOutsideClick: false,
+              showConfirmButton: false,
+              didOpen: function () { Swal.showLoading(); },
+            });
+            form.submit();
+          }
         });
       })();
     </script>
