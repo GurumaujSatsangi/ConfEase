@@ -240,6 +240,7 @@ function register(submissionId, change = () => {}) {
   const form = new FormData();
   form.set("mode_of_presentation", "Online");
   form.set("attending_offline", "0");
+  form.set("presenting_author", coAuthors[0]);
   form.set("video", new Blob([mp4(90)]), "talk.mp4");
   form.set("ppt", new Blob([pptx]), "slides.pptx");
   form.set("bio_0", "Primary author biography");
@@ -260,6 +261,8 @@ test("co-authors: the form lists them, and bad bios or photos are rejected befor
   for (const expected of ["Primary Author", authorEmail, "Co One", coAuthors[1], 'name="bio_2"', 'name="photo_2"']) assert.ok(page.includes(expected), expected);
 
   const cases = [
+    [(f) => f.delete("presenting_author"), /select the presenting author/],
+    [(f) => f.set("presenting_author", "someone-else@example.com"), /select the presenting author/],
     [(f) => f.delete("bio_1"), /enter a short bio/],
     [(f) => f.set("bio_0", "word ".repeat(101)), /must not exceed 100 words/],
     [(f) => f.delete("photo_0"), /upload a photograph/],
@@ -300,12 +303,15 @@ test("co-authors: a valid registration stores them and shows them to the author,
   ]);
   assert.equal(uploads.length, before + 3);
   assert.ok(rows.every((r) => r.photo_url.includes("co-author-photos/")));
+  const saved = (await pool.query("select presenting_author from registration where submission_id = $1", [id])).rows[0];
+  assert.equal(saved.presenting_author, coAuthors[0], "a co-author can be the presenting author");
 
   const authorPage = await (await request(`/conference/${conferenceId}`, authorToken)).text();
   const chairPage = await (await request(`/chair/dashboard/registrations/${conferenceId}`, chairToken)).text();
   for (const html of [authorPage, chairPage]) {
     assert.ok(html.includes("First co-author biography"));
     assert.ok(html.includes(rows[2].photo_url));
+    assert.ok(html.includes("Presenting Author:</strong> " + (html === chairPage ? `Co One (${coAuthors[0]})` : coAuthors[0])));
   }
 
   const exported = await request(`/chair/dashboard/registrations/${conferenceId}/export`, chairToken);

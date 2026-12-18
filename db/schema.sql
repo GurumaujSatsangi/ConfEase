@@ -614,7 +614,8 @@ CREATE TABLE public.registration (
     mode_of_presentation text,
     link_to_video text,
     attending_offline integer,
-    ppt_link text
+    ppt_link text,
+    presenting_author character varying
 );
 
 

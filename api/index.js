@@ -9757,9 +9757,17 @@ async function fileStartsWith(filePath, bytes) {
   }
 }
 
+// The address of the author picked as presenting author, as the submission
+// lists it, or null if the choice isn't one of the paper's authors.
+function presentingAuthorOf(body, authors) {
+  const picked = String(body.presenting_author || "").trim().toLowerCase();
+  return authors.find((a) => a.email.toLowerCase() === picked)?.email || null;
+}
+
 // Returns an error message for the first invalid input, or null.
 async function validateRegistration({ submission, body, files, authors }) {
   if (!["Online", "Offline"].includes(body.mode_of_presentation)) return "Please select a valid mode of presentation.";
+  if (!presentingAuthorOf(body, authors)) return "Please select the presenting author.";
   const offline = String(body.attending_offline ?? "").trim();
   if (!/^\d{1,3}$/.test(offline)) return "Please enter a valid number of authors attending offline.";
 
@@ -9938,8 +9946,8 @@ app.post("/submission/register/:id", checkAuth, async (req, res) => {
         try {
           await client.query("BEGIN");
           await client.query(
-            "insert into registration (conference_id, submission_id, mode_of_presentation, link_to_video, attending_offline, ppt_link) values ($1,$2,$3,$4,$5,$6)",
-            [submission.conference_id, submission.submission_id, req.body.mode_of_presentation, video.link, Number(req.body.attending_offline), ppt?.link || null]
+            "insert into registration (conference_id, submission_id, mode_of_presentation, link_to_video, attending_offline, ppt_link, presenting_author) values ($1,$2,$3,$4,$5,$6,$7)",
+            [submission.conference_id, submission.submission_id, req.body.mode_of_presentation, video.link, Number(req.body.attending_offline), ppt?.link || null, presentingAuthorOf(req.body, authors)]
           );
           for (const person of people) {
             await client.query(
@@ -10755,7 +10763,7 @@ async function loadRegistrationsDashboardData(conferenceId) {
   // list (still registered, just further along) rather than disappear.
   const submissionsResult = await pool.query(
     `select s.submission_id, s.title, s.primary_author, s.co_authors, s.paper_number, s.submission_status,
-            r.mode_of_presentation, r.link_to_video, r.attending_offline, r.ppt_link
+            r.mode_of_presentation, r.link_to_video, r.attending_offline, r.ppt_link, r.presenting_author
      from submissions s
      left join registration r on r.submission_id = s.submission_id
      where s.conference_id = $1 and s.submission_status = ANY($2)
@@ -10792,6 +10800,7 @@ async function loadRegistrationsDashboardData(conferenceId) {
     linkToVideo: s.link_to_video,
     attendingOffline: s.attending_offline,
     pptLink: s.ppt_link,
+    presentingAuthor: s.presenting_author ? formatNameEmail(s.presenting_author) : null,
   }));
 
   return {
@@ -10848,6 +10857,7 @@ app.get("/chair/dashboard/registrations/:id/export", checkChairAuth, conferenceO
       { header: "Submission Status", key: "submissionStatus", width: 30 },
       { header: "Registration Status", key: "registrationStatus", width: 20 },
       { header: "Mode of Presentation", key: "modeOfPresentation", width: 20 },
+      { header: "Presenting Author", key: "presentingAuthor", width: 30 },
       { header: "Attending Offline", key: "attendingOffline", width: 16 },
       { header: "Link to Video", key: "linkToVideo", width: 40 },
       { header: "Link to PPT", key: "pptLink", width: 40 },
@@ -10863,6 +10873,7 @@ app.get("/chair/dashboard/registrations/:id/export", checkChairAuth, conferenceO
         submissionStatus: row.submissionStatus,
         registrationStatus: row.registered ? "Registered" : "Not Registered",
         modeOfPresentation: row.modeOfPresentation || "",
+        presentingAuthor: row.presentingAuthor || "",
         attendingOffline: row.attendingOffline ?? "",
         linkToVideo: row.linkToVideo || "",
         pptLink: row.pptLink || "",

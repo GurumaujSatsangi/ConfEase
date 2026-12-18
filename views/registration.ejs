@@ -47,6 +47,18 @@
         </div>
 
         <div class="mb-3">
+          <label class="form-label d-block">Presenting Author <span class="text-danger">*</span></label>
+          <% authors.forEach(function (person, i) { %>
+            <div class="form-check">
+              <input class="form-check-input" type="radio" name="presenting_author" id="presentingAuthor<%= i %>" value="<%= person.email %>" required>
+              <label class="form-check-label" for="presentingAuthor<%= i %>">
+                <%= person.name || person.email %> (<%= person.email %>)<% if (person.isPrimary) { %> <span class="badge bg-primary">Primary Author</span><% } %>
+              </label>
+            </div>
+          <% }); %>
+        </div>
+
+        <div class="mb-3">
           <label for="attendingOffline" class="form-label">Number of Authors attending Offline <span class="text-danger">*</span></label>
           <input type="number" min="0" max="999" step="1" class="form-control" name="attending_offline" id="attendingOffline" required>
         </div>

@@ -108,6 +108,9 @@
                           <div id="collapse-<%= row.submissionId %>" class="accordion-collapse collapse" aria-labelledby="heading-<%= row.submissionId %>" data-bs-parent="#accordion-<%= row.submissionId %>">
                             <div class="accordion-body bg-white">
                               <p class="mb-1"><strong>Mode of Presentation:</strong> <%= row.modeOfPresentation %></p>
+                              <% if (row.presentingAuthor) { %>
+                              <p class="mb-1"><strong>Presenting Author:</strong> <%= row.presentingAuthor %></p>
+                              <% } %>
                               <p class="mb-1"><strong>Number of Authors Attending Offline:</strong> <%= row.attendingOffline %></p>
                               <p class="<%= row.pptLink ? 'mb-1' : 'mb-0' %>"><strong>Link to Video:</strong> <a href="<%= row.linkToVideo %>" target="_blank" rel="noopener"><%= row.linkToVideo %></a></p>
                               <% if (row.pptLink) { %>

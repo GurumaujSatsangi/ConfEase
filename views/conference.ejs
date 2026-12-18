@@ -348,6 +348,9 @@
                                 <div id="registrationDetails-<%= submission.submission_id %>" class="accordion-collapse collapse" data-bs-parent="#registrationAccordion-<%= submission.submission_id %>">
                                   <div class="accordion-body text-start">
                                     <p class="mb-1"><strong>Mode of Presentation:</strong> <%= submission.registration.mode_of_presentation %></p>
+                                    <% if (submission.registration.presenting_author) { %>
+                                    <p class="mb-1"><strong>Presenting Author:</strong> <%= submission.registration.presenting_author %></p>
+                                    <% } %>
                                     <p class="mb-1"><strong>Number of Authors attending Offline:</strong> <%= submission.registration.attending_offline %></p>
                                     <p class="<%= submission.registration.ppt_link ? 'mb-1' : 'mb-0' %>"><strong>Link to Video:</strong> <a href="<%= submission.registration.link_to_video %>" target="_blank" rel="noopener">Click Here</a></p>
                                     <% if (submission.registration.ppt_link) { %>

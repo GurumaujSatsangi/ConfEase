@@ -57,6 +57,7 @@ const post = (path, fields, { video = 90, ppt = false } = {}) => {
   for (const [key, value] of Object.entries(fields)) form.append(key, value);
   if (video !== null) form.append("video", new Blob([mp4(video)]), "talk.mp4");
   if (ppt) form.append("ppt", new Blob([pptx]), "slides.pptx");
+  if (!("presenting_author" in fields)) form.append("presenting_author", authorEmail);
   form.append("bio_0", "Primary author biography");
   form.append("photo_0", new Blob([Buffer.from([0x89, 0x50, 0x4e, 0x47])]), "me.png");
   return fetch(base + path, { method: "POST", redirect: "manual", headers, body: form });
@@ -105,6 +106,7 @@ test("full registration flow: form renders, submits, saves, and then disables it
   assert.ok(formHtml.includes("Conference Registration"), "page title");
   assert.ok(formHtml.includes("0003"), "paper id shown, zero-padded");
   assert.ok(formHtml.includes('name="mode_of_presentation"'));
+  assert.ok(formHtml.includes(`name="presenting_author" id="presentingAuthor0" value="${authorEmail}"`), "the primary author is a presenting-author choice");
   assert.ok(formHtml.includes('name="attending_offline"'));
   assert.ok(formHtml.includes('name="video"'));
   assert.ok(formHtml.includes('name="ppt"'));
@@ -121,6 +123,7 @@ test("full registration flow: form renders, submits, saves, and then disables it
   const row = (await pool.query("select * from registration where submission_id = $1", [submissionId])).rows[0];
   assert.equal(row.mode_of_presentation, "Offline");
   assert.equal(row.attending_offline, 2);
+  assert.equal(row.presenting_author, authorEmail);
   assert.match(row.link_to_video, /test-video-/);
   assert.match(row.ppt_link, /test-ppt-/);
 
@@ -142,6 +145,7 @@ test("full registration flow: form renders, submits, saves, and then disables it
   assert.ok(confHtml.includes(">Registered<"), "button should read Registered, not Register");
   assert.ok(confHtml.includes("Mode of Presentation:</strong> Offline"));
   assert.ok(confHtml.includes("Number of Authors attending Offline:</strong> 2"));
+  assert.ok(confHtml.includes(`Presenting Author:</strong> ${authorEmail}`));
   assert.ok(confHtml.includes(row.link_to_video));
   assert.ok(confHtml.includes(row.ppt_link), "the PPT link should also be shown");
 });
