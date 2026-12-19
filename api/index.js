@@ -9802,13 +9802,6 @@ async function validateRegistration({ submission, body, files, authors }) {
   return null;
 }
 
-// Registration is paused until this moment; it reopens by itself after.
-// Tests set REGISTRATION_OPENS_AT=0 to skip the pause.
-const REGISTRATION_OPENS_AT = process.env.REGISTRATION_OPENS_AT != null
-  ? Number(process.env.REGISTRATION_OPENS_AT)
-  : Date.parse("2026-12-19T12:00:00+05:30");
-const REGISTRATION_PAUSED_MESSAGE = "Registration will be enabled on 19.12.2026 at 12:00 PM (IST). Please fill the form sent by DEI CMT to the Primary Author.";
-
 // Shared by both routes below: loads the submission, checks the requester
 // may act on it, and checks it's actually at a registration-eligible
 // status. Returns { submission } on success, or null after already sending
@@ -9832,10 +9825,6 @@ async function loadRegistrationEligibleSubmission(req, res) {
   }
   if (!REGISTRATION_STATUSES.includes(submission.submission_status)) {
     res.redirect(`${postActionRedirect(submission.conference_id)}?message=Registration is not open for this submission yet.`);
-    return null;
-  }
-  if (Date.now() < REGISTRATION_OPENS_AT) {
-    res.redirect(`${postActionRedirect(submission.conference_id)}?message=${encodeURIComponent(REGISTRATION_PAUSED_MESSAGE)}`);
     return null;
   }
 

@@ -16,7 +16,3 @@
 // intermittent, unrelated-looking test failures once the suite reached
 // this size). 26 * 3 = 78, with real headroom again.
 process.env.DB_POOL_MAX = process.env.DB_POOL_MAX || "3";
-
-// Registration can be paused until a set time (see REGISTRATION_OPENS_AT in
-// api/index.js); tests run with it open.
-process.env.REGISTRATION_OPENS_AT = process.env.REGISTRATION_OPENS_AT ?? "0";
