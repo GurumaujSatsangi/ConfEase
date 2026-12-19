@@ -9881,9 +9881,19 @@ app.get("/submission/register/:id", checkAuth, async (req, res) => {
     const nameByEmail = Object.fromEntries(usersResult.rows.map((u) => [u.email, u.name]));
     const formatAuthor = (email) => (nameByEmail[email] ? `${nameByEmail[email]} (${email})` : email);
 
+    // Only a convenience: the form still opens, empty, if this fails.
+    const prefill = await pool
+      .query("select mode_of_presentation, attending_offline from registration_prefill where submission_id = $1", [req.params.id])
+      .then((r) => r.rows[0] || null)
+      .catch((err) => {
+        console.error("Error loading registration prefill:", err);
+        return null;
+      });
+
     return res.render("registration.ejs", {
       user: req.user,
       submission,
+      prefill,
       authors: await loadAuthors(submission),
       maxBioWords: MAX_BIO_WORDS,
       conferenceTitle: conferenceResult.rows[0]?.title || "",

@@ -1920,3 +1920,9 @@ CREATE TABLE IF NOT EXISTS public.registration_co_authors (
     PRIMARY KEY (submission_id, email)
 );
 
+
+CREATE TABLE IF NOT EXISTS public.registration_prefill (
+    submission_id uuid PRIMARY KEY REFERENCES public.submissions(submission_id) ON DELETE CASCADE,
+    mode_of_presentation text NOT NULL CHECK (mode_of_presentation IN ('Online', 'Offline')),
+    attending_offline integer NOT NULL CHECK (attending_offline BETWEEN 0 AND 999)
+);

@@ -150,6 +150,22 @@ test("full registration flow: form renders, submits, saves, and then disables it
   assert.ok(confHtml.includes(row.ppt_link), "the PPT link should also be shown");
 });
 
+test("imported answers prefill the form without registering the paper", async () => {
+  const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Poster Presentation");
+  const formHtml = async () => (await (await get(`/submission/register/${submissionId}`)).text());
+
+  const empty = await formHtml();
+  assert.ok(!/value="(Online|Offline)" checked/.test(empty));
+  assert.ok(!empty.includes("filled in from the form"));
+
+  await pool.query("insert into registration_prefill (submission_id, mode_of_presentation, attending_offline) values ($1,'Online',0)", [submissionId]);
+  const filled = await formHtml();
+  assert.match(filled, /value="Online" checked/);
+  assert.doesNotMatch(filled, /value="Offline" checked/);
+  assert.match(filled, /id="attendingOffline" value="0"/);
+  assert.ok(filled.includes("filled in from the form"));
+});
+
 test("POST rejects registering an Oral Presentation submission with no PPT, without writing a row", async () => {
   const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Oral Presentation");
 
