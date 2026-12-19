@@ -160,10 +160,22 @@ test("imported answers prefill the form without registering the paper", async ()
 
   await pool.query("insert into registration_prefill (submission_id, mode_of_presentation, attending_offline) values ($1,'Online',0)", [submissionId]);
   const filled = await formHtml();
-  assert.match(filled, /value="Online" checked/);
+  assert.match(filled, /value="Online" checked disabled/);
   assert.doesNotMatch(filled, /value="Offline" checked/);
-  assert.match(filled, /id="attendingOffline" value="0"/);
+  assert.match(filled, /value="Offline"\s+disabled/);
+  assert.match(filled, /id="attendingOffline" value="0" disabled/);
   assert.ok(filled.includes("filled in from the form"));
+  assert.doesNotMatch(empty, /(value="(Online|Offline)"|id="attendingOffline" value="")\s+disabled/, "without imported answers the fields stay editable");
+});
+
+test("imported answers are saved whether the browser leaves them out or sends something else", async () => {
+  for (const fields of [{}, { mode_of_presentation: "Offline", attending_offline: "9" }]) {
+    const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Poster Presentation");
+    await pool.query("insert into registration_prefill (submission_id, mode_of_presentation, attending_offline) values ($1,'Online',0)", [submissionId]);
+    assert.match(loc(await post(`/submission/register/${submissionId}`, fields)), /Registration submitted successfully/);
+    const row = (await pool.query("select * from registration where submission_id = $1", [submissionId])).rows[0];
+    assert.deepEqual([row.mode_of_presentation, row.attending_offline], ["Online", 0]);
+  }
 });
 
 test("POST rejects registering an Oral Presentation submission with no PPT, without writing a row", async () => {

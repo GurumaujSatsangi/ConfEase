@@ -9802,6 +9802,16 @@ async function validateRegistration({ submission, body, files, authors }) {
   return null;
 }
 
+// The answers already collected through the Google Form, or null. They are
+// final: the form shows them locked, and they replace whatever is posted.
+async function loadRegistrationPrefill(submissionId) {
+  const result = await pool.query(
+    "select mode_of_presentation, attending_offline from registration_prefill where submission_id = $1",
+    [submissionId]
+  );
+  return result.rows[0] || null;
+}
+
 // Shared by both routes below: loads the submission, checks the requester
 // may act on it, and checks it's actually at a registration-eligible
 // status. Returns { submission } on success, or null after already sending
@@ -9870,14 +9880,7 @@ app.get("/submission/register/:id", checkAuth, async (req, res) => {
     const nameByEmail = Object.fromEntries(usersResult.rows.map((u) => [u.email, u.name]));
     const formatAuthor = (email) => (nameByEmail[email] ? `${nameByEmail[email]} (${email})` : email);
 
-    // Only a convenience: the form still opens, empty, if this fails.
-    const prefill = await pool
-      .query("select mode_of_presentation, attending_offline from registration_prefill where submission_id = $1", [req.params.id])
-      .then((r) => r.rows[0] || null)
-      .catch((err) => {
-        console.error("Error loading registration prefill:", err);
-        return null;
-      });
+    const prefill = await loadRegistrationPrefill(req.params.id);
 
     return res.render("registration.ejs", {
       user: req.user,
@@ -9920,7 +9923,8 @@ app.post("/submission/register/:id", checkAuth, async (req, res) => {
 
         const files = Object.fromEntries((req.files || []).map((f) => [f.fieldname, f]));
         const authors = await loadAuthors(submission);
-        const problem = await validateRegistration({ submission, body: req.body || {}, files, authors });
+        req.body = { ...req.body, ...(await loadRegistrationPrefill(submission.submission_id)) };
+        const problem = await validateRegistration({ submission, body: req.body, files, authors });
         if (problem) return back(problem);
         if (!isDriveConfigured()) {
           console.error("Google Drive is not configured; registration uploads are unavailable.");

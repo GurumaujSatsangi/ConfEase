@@ -35,7 +35,7 @@
 
       <% if (prefill) { %>
       <div class="alert alert-info" role="alert">
-        The mode of presentation and the number of authors attending offline are filled in from the form sent earlier by DEI CMT. Please check them and change them if needed.
+        The mode of presentation and the number of authors attending offline are filled in from the form sent earlier by DEI CMT and cannot be changed.
       </div>
       <% } %>
 
@@ -43,11 +43,11 @@
         <div class="mb-3">
           <label class="form-label d-block">Mode of Presentation <span class="text-danger">*</span></label>
           <div class="form-check form-check-inline">
-            <input class="form-check-input" type="radio" name="mode_of_presentation" id="modeOnline" value="Online" <%= prefill?.mode_of_presentation === 'Online' ? 'checked' : '' %> required>
+            <input class="form-check-input" type="radio" name="mode_of_presentation" id="modeOnline" value="Online" <%= prefill?.mode_of_presentation === 'Online' ? 'checked' : '' %> <%= prefill ? 'disabled' : '' %> required>
             <label class="form-check-label" for="modeOnline">Online</label>
           </div>
           <div class="form-check form-check-inline">
-            <input class="form-check-input" type="radio" name="mode_of_presentation" id="modeOffline" value="Offline" <%= prefill?.mode_of_presentation === 'Offline' ? 'checked' : '' %> required>
+            <input class="form-check-input" type="radio" name="mode_of_presentation" id="modeOffline" value="Offline" <%= prefill?.mode_of_presentation === 'Offline' ? 'checked' : '' %> <%= prefill ? 'disabled' : '' %> required>
             <label class="form-check-label" for="modeOffline">Offline</label>
           </div>
         </div>
@@ -66,7 +66,7 @@
 
         <div class="mb-3">
           <label for="attendingOffline" class="form-label">Number of Authors attending Offline <span class="text-danger">*</span></label>
-          <input type="number" min="0" max="999" step="1" class="form-control" name="attending_offline" id="attendingOffline" value="<%= prefill?.attending_offline ?? '' %>" required>
+          <input type="number" min="0" max="999" step="1" class="form-control" name="attending_offline" id="attendingOffline" value="<%= prefill?.attending_offline ?? '' %>" <%= prefill ? 'disabled' : '' %> required>
         </div>
 
         <div class="mb-3">
