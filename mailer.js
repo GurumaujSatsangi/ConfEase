@@ -176,7 +176,7 @@ export async function sendMail(to, subject, text, html, cc = null) {
     }
     // Recorded (not sent) so tests can assert who *would* have been
     // emailed - see testSentEmails/resetTestSentEmails above.
-    testSentEmails.push({ to, subject });
+    testSentEmails.push({ to, subject, cc, text: mailOptions.text });
     return { messageId: "skipped-in-test@localhost", accepted: [to], rejected: [] };
   }
 

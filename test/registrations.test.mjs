@@ -12,6 +12,7 @@ process.env.SKIP_AUTOLISTEN = "1"; // see api/index.js - avoids a second, unclos
 
 const { default: app } = await import("../api/index.js");
 const { default: pool } = await import("../config/db.js");
+const { testSentEmails, testForcedFailures } = await import("../mailer.js");
 
 const server = app.listen(0);
 const base = `http://127.0.0.1:${server.address().port}`;
@@ -155,17 +156,22 @@ test("the Excel export returns an .xlsx file with one row per final-camera-ready
 });
 
 // Runs last: it clears the registration the tests above rely on.
-test("resetting a registration clears only what the author submitted", async () => {
+test("resetting a registration clears only what the author submitted, and emails the remarks", async () => {
   const id = registeredSubmissionId;
-  const reset = async (token) => {
-    const res = await fetch(`${base}/chair/dashboard/reset-registration/${id}`, { method: "POST", redirect: "manual", headers: { Authorization: `Bearer ${token}` } });
+  const remarks = "The video has no sound.\r\nIn case of doubt, use <MP4> & test it.";
+  const reset = async (token, text = remarks) => {
+    const res = await fetch(`${base}/chair/dashboard/reset-registration/${id}`, { method: "POST", redirect: "manual", headers: { Authorization: `Bearer ${token}` }, body: new URLSearchParams({ remarks: text }) });
     return decodeURIComponent(res.headers.get("location") || "");
   };
   const count = async (table) => (await pool.query(`select count(*)::int as n from ${table} where submission_id = $1`, [id])).rows[0].n;
   const paper = async () => (await pool.query("select * from submissions where submission_id = $1", [id])).rows[0];
   await pool.query("insert into registration_co_authors (submission_id, email, bio, photo_url) values ($1,$2,'Bio','https://photo.example/a.png')", [id, authorAEmail]);
   await pool.query("insert into registration_prefill (submission_id, mode_of_presentation, attending_offline) values ($1,'Online',2)", [id]);
+  await pool.query("update submissions set co_authors = $2 where submission_id = $1", [id, [authorBEmail]]);
+  const title = "R&D Conference";
+  await pool.query("update conferences set title = $2, registration_deadline = '2099-12-22' where conference_id = $1", [conferenceId, title]);
   const original = await paper();
+  testSentEmails.length = 0;
 
   const html = await (await get(`/chair/dashboard/registrations/${conferenceId}`, chairToken)).text();
   assert.equal(html.split("/chair/dashboard/reset-registration/").length - 1, 1, "only the registered paper can be reset");
@@ -175,10 +181,25 @@ test("resetting a registration clears only what the author submitted", async () 
 
   await pool.query("update submissions set submission_status = 'Presentation Completed' where submission_id = $1", [id]);
   assert.match(await reset(chairToken), /already been scored or presented/);
-  assert.equal(await count("registration"), 1);
   await pool.query("update submissions set submission_status = $2 where submission_id = $1", [id, original.submission_status]);
+  assert.match(await reset(chairToken, "  "), /enter the remarks/);
+  assert.match(await reset(chairToken, "x".repeat(2001)), /must not exceed/);
+  await pool.query("update conferences set registration_deadline = '2000-01-01' where conference_id = $1", [conferenceId]);
+  assert.match(await reset(chairToken), /extend the deadline/);
+  await pool.query("update conferences set registration_deadline = '2099-12-22' where conference_id = $1", [conferenceId]);
+  assert.equal(await count("registration"), 1, "every refusal leaves the registration alone");
+  assert.equal(await count("registration_co_authors"), 1);
+  assert.equal(testSentEmails.length, 0);
 
-  assert.match(await reset(chairToken), /Registration reset/);
+  assert.match(await reset(chairToken), /Registration reset\. The author has been emailed/);
+  assert.equal(testSentEmails.length, 1);
+  const [mail] = testSentEmails;
+  assert.equal(mail.to, authorAEmail);
+  assert.deepEqual(mail.cc, [authorBEmail]);
+  assert.equal(mail.subject, `URGENT: Re-Registration Required | Paper ID: 0101 | ${title}`);
+  for (const part of ["Dear Author A,", `Conference: ${title}`, "Paper Title: Registered Oral Paper", "The video has no sound.\nIn case of doubt, use <MP4> & test it.", "by 22 December 2099", "not affected by this reset."]) {
+    assert.ok(mail.text.includes(part), `${part}\n---\n${mail.text}`);
+  }
   assert.equal(await count("registration"), 0);
   assert.equal(await count("registration_co_authors"), 0);
   assert.equal(await count("registration_prefill"), 1, "the Google Form answers stay");
@@ -187,4 +208,11 @@ test("resetting a registration clears only what the author submitted", async () 
 
   const authorToken = jwt.sign({ typ: "access", email: authorAEmail, name: "Author A", user_id: 3, role: "user", roles: {} }, secret, { expiresIn: "5m" });
   assert.equal((await get(`/submission/register/${id}`, authorToken)).status, 200, "the author can register again");
+  assert.equal(testSentEmails.length, 1, "nothing is emailed when there was nothing to reset");
+
+  await pool.query("insert into registration (conference_id, submission_id, mode_of_presentation) values ($1,$2,'Online')", [conferenceId, id]);
+  testForcedFailures.add(authorAEmail);
+  assert.match(await reset(chairToken), /Registration reset, but the email to the author could not be sent/);
+  testForcedFailures.clear();
+  assert.equal(await count("registration"), 0);
 });

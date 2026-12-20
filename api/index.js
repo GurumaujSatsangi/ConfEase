@@ -10858,12 +10858,46 @@ app.get("/chair/dashboard/registrations/:id", checkChairAuth, async (req, res) =
   }
 });
 
-// Clears what the author submitted so they can register again. The paper, its
-// status, the imported Google Form answers and the uploaded files are kept.
+const MAX_RESET_REMARKS_LENGTH = 2000;
+
+// Tells the authors that they have to register again, and why.
+async function sendRegistrationResetEmail(submission, conference, remarks) {
+  const paperId = formatPaperId(submission.paper_number) || "—";
+  const deadline = conference.registration_deadline
+    ? `by <b>${new Date(formatDateISO(conference.registration_deadline)).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" })}</b>`
+    : "at the earliest";
+  // sendMail() cuts a body off at "In case of ", as an old-style sign-off;
+  // the non-breaking space keeps the chair's own words from triggering that.
+  const userText = (value) => escapeHtml(value).replace(/case of /gi, (m) => m.replace(" ", "&nbsp;"));
+  const body =
+    `${greeting(await getUserDisplayName(submission.primary_author))}<br><br>` +
+    `This is to inform you that the Conference Admin has reset the registration of your submission. Your earlier registration is no longer valid, and you are required to register again.<br><br>` +
+    `<b>Conference:</b> ${userText(conference.title)}<br>` +
+    `<b>Paper ID:</b> ${paperId}<br>` +
+    `<b>Paper Title:</b> ${userText(submission.title)}<br><br>` +
+    `<b>Remarks from the Conference Admin:</b><br>${userText(remarks).replace(/\r?\n/g, "<br>")}<br><br>` +
+    `<b>What you need to do:</b><br>` +
+    `1. Log in to the <a href="https://cmt.dei.ac.in">DEI Conference Management Toolkit</a> using the primary author's account.<br>` +
+    `2. Open the conference page and click <b>Register</b> next to your submission.<br>` +
+    `3. Fill in the registration form again, including the presentation video, the PPT (if applicable), and the short bio and photograph of every author.<br><br>` +
+    `Please complete your registration ${deadline}. The details submitted earlier have been cleared, so all files need to be uploaded again.<br><br>` +
+    `Your paper and its acceptance status are not affected by this reset.`;
+  return sendMail(
+    submission.primary_author,
+    `URGENT: Re-Registration Required | Paper ID: ${paperId} | ${conference.title}`,
+    null,
+    body,
+    submission.co_authors?.length ? submission.co_authors : null
+  );
+}
+
+// Clears what the author submitted so they can register again, and emails
+// them the chair's remarks. The paper, its status, the imported Google Form
+// answers and the uploaded files are kept.
 app.post("/chair/dashboard/reset-registration/:id", checkChairAuth, async (req, res) => {
   try {
     const submission = (await pool.query(
-      "select conference_id, submission_status from submissions where submission_id = $1",
+      "select conference_id, submission_status, title, primary_author, co_authors, paper_number from submissions where submission_id = $1",
       [req.params.id]
     )).rows[0];
     if (!submission) return res.redirect("/chair/dashboard?message=Submission not found.");
@@ -10874,13 +10908,33 @@ app.post("/chair/dashboard/reset-registration/:id", checkChairAuth, async (req, 
     if (!REGISTRATION_STATUSES.includes(submission.submission_status)) {
       return back("This registration can't be reset because the paper has already been scored or presented.");
     }
+    const remarks = String(req.body?.remarks || "").trim();
+    if (!remarks) return back("Please enter the remarks for the author. The registration was not reset.");
+    if (remarks.length > MAX_RESET_REMARKS_LENGTH) {
+      return back(`The remarks must not exceed ${MAX_RESET_REMARKS_LENGTH} characters. The registration was not reset.`);
+    }
+    const conference = (await pool.query(
+      "select title, registration_deadline from conferences where conference_id = $1",
+      [submission.conference_id]
+    )).rows[0];
+    // The author would be told to register again but find the form closed.
+    if (conference.registration_deadline && getCurrentDateIST() > formatDateISO(conference.registration_deadline)) {
+      return back("The registration deadline has passed, so the author could not register again. Please extend the deadline first. The registration was not reset.");
+    }
     // One statement, so both tables are cleared or neither is.
     const deleted = await pool.query(
       `with authors as (delete from registration_co_authors where submission_id = $1)
        delete from registration where submission_id = $1`,
       [req.params.id]
     );
-    return back(deleted.rowCount ? "Registration reset. The author can now register again." : "This paper has no registration to reset.");
+    if (!deleted.rowCount) return back("This paper has no registration to reset.");
+    try {
+      await sendRegistrationResetEmail(submission, conference, remarks);
+    } catch (mailErr) {
+      console.error(`Error emailing the registration reset of submission ${req.params.id}:`, mailErr);
+      return back("Registration reset, but the email to the author could not be sent. Please inform them yourself.");
+    }
+    return back("Registration reset. The author has been emailed to register again.");
   } catch (err) {
     console.error("Error resetting registration:", err);
     return res.redirect("/chair/dashboard?message=Error resetting the registration.");

@@ -133,10 +133,8 @@
                         </div>
                       </div>
                       <% if (row.canReset) { %>
-                      <form method="POST" action="/chair/dashboard/reset-registration/<%= row.submissionId %>" class="confirm-delete-form text-center mt-2"
-                        data-confirm-title="Reset this registration?"
-                        data-confirm-text="Paper <%= row.paperId %>: everything the author submitted at registration will be cleared and they will have to register again. This cannot be undone."
-                        data-confirm-button="Yes, reset it">
+                      <form method="POST" action="/chair/dashboard/reset-registration/<%= row.submissionId %>" class="reset-registration-form text-center mt-2" data-paper-id="<%= row.paperId %>">
+                        <input type="hidden" name="remarks">
                         <button type="submit" class="btn btn-sm btn-outline-danger">Reset Registration</button>
                       </form>
                       <% } %>
@@ -161,6 +159,44 @@
       <% } %>
     </div>
 
+    <script>
+      // Must come before script.js, so this runs ahead of its loading modal.
+      document.querySelectorAll('form.reset-registration-form').forEach(function (form) {
+        form.addEventListener('submit', async function (e) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          const paper = 'Paper ' + form.dataset.paperId;
+          const sure = await Swal.fire({
+            icon: 'warning',
+            title: 'Are you sure?',
+            text: paper + ': everything the author submitted at registration will be cleared and they will have to register again. This cannot be undone.',
+            showCancelButton: true,
+            confirmButtonText: 'Yes',
+            confirmButtonColor: '#dc3545',
+            cancelButtonText: 'Cancel',
+          });
+          if (!sure.isConfirmed) return;
+          const answer = await Swal.fire({
+            title: 'Remarks for the author',
+            text: paper + ': these remarks will be emailed to the primary author and co-authors.',
+            input: 'textarea',
+            inputPlaceholder: 'Why does the author need to register again?',
+            inputAttributes: { maxlength: 2000, 'aria-label': 'Remarks for the author' },
+            inputValidator: function (value) {
+              return value.trim() ? null : 'Please enter the remarks.';
+            },
+            showCancelButton: true,
+            confirmButtonText: 'Reset & Send Email',
+            confirmButtonColor: '#dc3545',
+            cancelButtonText: 'Cancel',
+          });
+          if (!answer.isConfirmed) return;
+          form.elements.remarks.value = answer.value;
+          Swal.fire({ title: 'Resetting…', allowOutsideClick: false, showConfirmButton: false, didOpen: function () { Swal.showLoading(); } });
+          form.submit();
+        });
+      });
+    </script>
     <script src="/script.js"></script>
     <%- include('../partials/footer') %>
 
