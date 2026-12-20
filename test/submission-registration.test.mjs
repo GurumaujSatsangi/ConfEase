@@ -172,7 +172,7 @@ test("imported answers are saved whether the browser leaves them out or sends so
   for (const fields of [{}, { mode_of_presentation: "Offline", attending_offline: "9" }]) {
     const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Poster Presentation");
     await pool.query("insert into registration_prefill (submission_id, mode_of_presentation, attending_offline) values ($1,'Online',0)", [submissionId]);
-    assert.match(loc(await post(`/submission/register/${submissionId}`, fields)), /Registration submitted successfully/);
+    assert.match(loc(await post(`/submission/register/${submissionId}`, fields, { ppt: true })), /Registration submitted successfully/);
     const row = (await pool.query("select * from registration where submission_id = $1", [submissionId])).rows[0];
     assert.deepEqual([row.mode_of_presentation, row.attending_offline], ["Online", 0]);
   }
@@ -191,13 +191,16 @@ test("POST rejects registering an Oral Presentation submission with no PPT, with
   assert.equal(row.rows.length, 0);
 });
 
-test("a Poster Presentation submission can register with no PPT link", async () => {
-  const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Poster Presentation");
+test("the PPT is required for offline oral papers and online posters, but not for offline posters", async () => {
+  const offline = { mode_of_presentation: "Offline", attending_offline: "1" };
+  const oral = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Oral Presentation");
+  assert.match(loc(await post(`/submission/register/${oral.submissionId}`, offline)), /upload your PPT/);
 
-  const res = await post(`/submission/register/${submissionId}`, {
-    mode_of_presentation: "Online",
-    attending_offline: "0",
-  });
+  const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Poster Presentation");
+  const online = { mode_of_presentation: "Online", attending_offline: "0" };
+  assert.match(loc(await post(`/submission/register/${submissionId}`, online)), /upload your PPT/);
+
+  const res = await post(`/submission/register/${submissionId}`, offline);
   assert.doesNotMatch(loc(res), /PPT/);
 
   const row = await pool.query("select ppt_link from registration where submission_id = $1", [submissionId]);
@@ -213,7 +216,7 @@ test("My Submissions shows the Link for Online Attendees for online poster/oral 
   await post(`/submission/register/${onlinePoster.submissionId}`, {
     mode_of_presentation: "Online",
     attending_offline: "0",
-  });
+  }, { ppt: true });
 
   const onlineHtml = await (await get(`/conference/${onlinePoster.conferenceId}`)).text();
   assert.ok(onlineHtml.includes("Link for Online Attendees"));

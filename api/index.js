@@ -9764,6 +9764,11 @@ function presentingAuthorOf(body, authors) {
   return authors.find((a) => a.email.toLowerCase() === picked)?.email || null;
 }
 
+// Who must upload a PPT: every oral paper, and posters presented online.
+function isPptRequired(submission, mode) {
+  return submission.submission_status === "Submitted Final Camera Ready Paper for Oral Presentation" || mode === "Online";
+}
+
 // Returns an error message for the first invalid input, or null.
 async function validateRegistration({ submission, body, files, authors }) {
   if (!["Online", "Offline"].includes(body.mode_of_presentation)) return "Please select a valid mode of presentation.";
@@ -9776,8 +9781,8 @@ async function validateRegistration({ submission, body, files, authors }) {
   if (path.extname(video.originalname).toLowerCase() !== ".mp4") return "The video must be an MP4 file.";
 
   const ppt = files.ppt;
-  if (!ppt && submission.submission_status === "Submitted Final Camera Ready Paper for Oral Presentation") {
-    return "Please upload your PPT - it is mandatory for Oral Presentation.";
+  if (!ppt && isPptRequired(submission, body.mode_of_presentation)) {
+    return "Please upload your PPT - it is mandatory for Oral Presentation and for Online Poster Presentation.";
   }
   if (ppt) {
     if (path.extname(ppt.originalname).toLowerCase() !== ".pptx" || !(await fileStartsWith(ppt.path, [0x50, 0x4b, 0x03, 0x04]))) {
@@ -10810,6 +10815,8 @@ async function loadRegistrationsDashboardData(conferenceId) {
     coAuthors: Array.isArray(s.co_authors) && s.co_authors.length ? s.co_authors.map(formatNameEmail).join(", ") : "None",
     submissionStatus: s.submission_status,
     registered: s.mode_of_presentation != null,
+    // Once scored or presented, the author could not register again.
+    canReset: s.mode_of_presentation != null && REGISTRATION_STATUSES.includes(s.submission_status),
     modeOfPresentation: s.mode_of_presentation,
     linkToVideo: s.link_to_video,
     attendingOffline: s.attending_offline,
@@ -10848,6 +10855,35 @@ app.get("/chair/dashboard/registrations/:id", checkChairAuth, async (req, res) =
   } catch (err) {
     console.error("Error loading registrations dashboard:", err);
     return res.redirect("/chair/dashboard?message=Error loading registrations.");
+  }
+});
+
+// Clears what the author submitted so they can register again. The paper, its
+// status, the imported Google Form answers and the uploaded files are kept.
+app.post("/chair/dashboard/reset-registration/:id", checkChairAuth, async (req, res) => {
+  try {
+    const submission = (await pool.query(
+      "select conference_id, submission_status from submissions where submission_id = $1",
+      [req.params.id]
+    )).rows[0];
+    if (!submission) return res.redirect("/chair/dashboard?message=Submission not found.");
+    if (!(await chairOwnsConference(req.user.email, submission.conference_id))) {
+      return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+    }
+    const back = (message) => res.redirect(`/chair/dashboard/registrations/${submission.conference_id}?message=${encodeURIComponent(message)}`);
+    if (!REGISTRATION_STATUSES.includes(submission.submission_status)) {
+      return back("This registration can't be reset because the paper has already been scored or presented.");
+    }
+    // One statement, so both tables are cleared or neither is.
+    const deleted = await pool.query(
+      `with authors as (delete from registration_co_authors where submission_id = $1)
+       delete from registration where submission_id = $1`,
+      [req.params.id]
+    );
+    return back(deleted.rowCount ? "Registration reset. The author can now register again." : "This paper has no registration to reset.");
+  } catch (err) {
+    console.error("Error resetting registration:", err);
+    return res.redirect("/chair/dashboard?message=Error resetting the registration.");
   }
 });
 

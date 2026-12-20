@@ -132,6 +132,14 @@
                           </div>
                         </div>
                       </div>
+                      <% if (row.canReset) { %>
+                      <form method="POST" action="/chair/dashboard/reset-registration/<%= row.submissionId %>" class="confirm-delete-form text-center mt-2"
+                        data-confirm-title="Reset this registration?"
+                        data-confirm-text="Paper <%= row.paperId %>: everything the author submitted at registration will be cleared and they will have to register again. This cannot be undone."
+                        data-confirm-button="Yes, reset it">
+                        <button type="submit" class="btn btn-sm btn-outline-danger">Reset Registration</button>
+                      </form>
+                      <% } %>
                     <% } else { %>
                       <div class="text-center">
                         <span class="badge bg-warning text-dark">Not Registered</span>

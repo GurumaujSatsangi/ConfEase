@@ -76,9 +76,9 @@
         </div>
 
         <div class="mb-3">
-          <label for="ppt" class="form-label">Presentation (PPT)</label>
+          <label for="ppt" class="form-label">Presentation (PPT) <span class="text-danger d-none" id="pptRequiredMark">*</span></label>
           <input type="file" class="form-control" name="ppt" id="ppt" accept=".pptx">
-          <small class="form-text text-muted">.pptx only, up to 25 MB. <strong>Mandatory for Oral Presentation.</strong></small>
+          <small class="form-text text-muted">.pptx only, up to 25 MB. <strong>Mandatory for Oral Presentation and for Online Poster Presentation.</strong></small>
         </div>
 
         <% if (authors.length > 0) { %>
@@ -125,6 +125,18 @@
         const MB = 1024 * 1024;
         const words = (text) => text.trim().split(/\s+/).filter(Boolean).length;
 
+        // Every oral paper needs a PPT; a poster needs one only when online.
+        function updatePptRequired() {
+          const mode = form.querySelector('input[name="mode_of_presentation"]:checked');
+          const required = isOralPresentation || (mode !== null && mode.value === 'Online');
+          document.getElementById('ppt').required = required;
+          document.getElementById('pptRequiredMark').classList.toggle('d-none', !required);
+        }
+        form.querySelectorAll('input[name="mode_of_presentation"]').forEach(function (radio) {
+          radio.addEventListener('change', updatePptRequired);
+        });
+        updatePptRequired();
+
         document.querySelectorAll('.co-author-bio').forEach(function (box) {
           box.addEventListener('input', function () {
             const counter = box.parentElement.querySelector('.bio-count');
@@ -137,7 +149,6 @@
           const video = document.getElementById('video').files[0];
           const ppt = document.getElementById('ppt').files[0];
           if (video.size > 100 * MB) return 'The video must not exceed 100 MB.';
-          if (isOralPresentation && !ppt) return 'The PPT is mandatory for Oral Presentation.';
           if (ppt && ppt.size > 25 * MB) return 'The PPT must not exceed 25 MB.';
           for (const box of document.querySelectorAll('.co-author-bio')) {
             if (words(box.value) > maxBioWords) return 'Each bio must be ' + maxBioWords + ' words or fewer.';

@@ -153,3 +153,38 @@ test("the Excel export returns an .xlsx file with one row per final-camera-ready
   assert.equal(unregisteredRow[6], "Not Registered");
   assert.equal(scoredRow[6], "Not Registered");
 });
+
+// Runs last: it clears the registration the tests above rely on.
+test("resetting a registration clears only what the author submitted", async () => {
+  const id = registeredSubmissionId;
+  const reset = async (token) => {
+    const res = await fetch(`${base}/chair/dashboard/reset-registration/${id}`, { method: "POST", redirect: "manual", headers: { Authorization: `Bearer ${token}` } });
+    return decodeURIComponent(res.headers.get("location") || "");
+  };
+  const count = async (table) => (await pool.query(`select count(*)::int as n from ${table} where submission_id = $1`, [id])).rows[0].n;
+  const paper = async () => (await pool.query("select * from submissions where submission_id = $1", [id])).rows[0];
+  await pool.query("insert into registration_co_authors (submission_id, email, bio, photo_url) values ($1,$2,'Bio','https://photo.example/a.png')", [id, authorAEmail]);
+  await pool.query("insert into registration_prefill (submission_id, mode_of_presentation, attending_offline) values ($1,'Online',2)", [id]);
+  const original = await paper();
+
+  const html = await (await get(`/chair/dashboard/registrations/${conferenceId}`, chairToken)).text();
+  assert.equal(html.split("/chair/dashboard/reset-registration/").length - 1, 1, "only the registered paper can be reset");
+
+  const otherChair = jwt.sign({ typ: "chair", email: "registrations-other-chair@example.com", name: "Other Chair", user_id: 2, role: "chair" }, secret, { expiresIn: "5m" });
+  assert.match(await reset(otherChair), /not authorized/);
+
+  await pool.query("update submissions set submission_status = 'Presentation Completed' where submission_id = $1", [id]);
+  assert.match(await reset(chairToken), /already been scored or presented/);
+  assert.equal(await count("registration"), 1);
+  await pool.query("update submissions set submission_status = $2 where submission_id = $1", [id, original.submission_status]);
+
+  assert.match(await reset(chairToken), /Registration reset/);
+  assert.equal(await count("registration"), 0);
+  assert.equal(await count("registration_co_authors"), 0);
+  assert.equal(await count("registration_prefill"), 1, "the Google Form answers stay");
+  assert.deepEqual(await paper(), original);
+  assert.match(await reset(chairToken), /no registration to reset/);
+
+  const authorToken = jwt.sign({ typ: "access", email: authorAEmail, name: "Author A", user_id: 3, role: "user", roles: {} }, secret, { expiresIn: "5m" });
+  assert.equal((await get(`/submission/register/${id}`, authorToken)).status, 200, "the author can register again");
+});
