@@ -28,7 +28,9 @@ import ExcelJS from "exceljs";
 import { ZipArchive } from "archiver";
 import fs from "fs";
 import os from "os";
-import { uploadToDrive, deleteDriveFile, isDriveConfigured } from "../drive.js";
+import { pipeline } from "stream/promises";
+import { uploadToDrive, deleteDriveFile, isDriveConfigured, driveFileIdFromLink, openDriveFile } from "../drive.js";
+import { createPosterPdf } from "../posterPdf.js";
 import { readZip, paperNumberFromReportName } from "../fileChecks.js";
 
 // Conference descriptions are rich text from the chair editor. Only safe formatting is kept.
@@ -7945,11 +7947,163 @@ app.post("/chair/dashboard/delete-conference/:id", checkChairAuth,async (req, re
   }
 });
 
-// Runs an autofill -> export against the given Brand Template, downloads
-// the (24h-only) result, and re-uploads it to Cloudinary for a permanent
-// URL. Shared by every certificate category below.
-async function generateCertificateAndUpload(templateId, fields, publicId) {
-  const canvaPdfUrl = await canva.generateCertificatePdfUrl(templateId, fields);
+// Certificates that go to people rather than papers, each with its own tab
+// on the Manage Certificates page.
+const CERTIFICATE_ROLES = {
+  reviewer: { label: "Reviewer", tab: "Reviewers" },
+  session_chair: { label: "Session Chair", tab: "Session Chairs" },
+  volunteer: { label: "Volunteer", tab: "Volunteers" },
+};
+
+// A paper's certificate can be generated once it has been presented.
+const CERTIFICATE_ELIGIBLE_STATUSES = ["Poster Scored", "Presentation Completed"];
+
+// The tab (and template) a paper belongs to: its track, or its subject area
+// when that area is not part of any track.
+const CERTIFICATE_TEMPLATE_KEY_SQL = `case
+    when t.group_id is not null then 'track:' || t.group_id
+    when t.track_id is not null then 'area:' || t.track_id
+    else 'none' end`;
+
+// Template ids the chair saved on the Manage Certificates page, by key.
+async function loadCertificateTemplates(conferenceId) {
+  const result = await pool.query("select template_key, brand_template_id from certificate_templates where conference_id = $1", [conferenceId]);
+  return Object.fromEntries(result.rows.map((r) => [r.template_key, r.brand_template_id]));
+}
+
+const isPosterSubmission = (submission) => /poster/i.test(submission.submission_status || "");
+
+// A track's own template wins; the ids in .env are the fallback.
+function submissionTemplateId(templates, submission) {
+  return templates[submission.template_key] || (isPosterSubmission(submission) ? CANVA_TEMPLATE_IDS.poster : CANVA_TEMPLATE_IDS.paper);
+}
+
+function roleTemplateId(templates, role) {
+  return templates[role] || CANVA_TEMPLATE_IDS[role];
+}
+
+// Accepts a template id, or the link of the template copied from Canva.
+// Returns null when it is neither.
+function parseBrandTemplateId(value) {
+  const text = String(value || "").trim();
+  const id = text.match(/brand-templates\/([A-Za-z0-9_-]+)/)?.[1] || text;
+  return /^[A-Za-z0-9_-]{5,64}$/.test(id) ? id : null;
+}
+
+async function loadCertificateSubmission(submissionId) {
+  const result = await pool.query(
+    `select s.submission_id, s.conference_id, s.title, s.paper_number, s.primary_author, s.co_authors, s.submission_status,
+            ${CERTIFICATE_TEMPLATE_KEY_SQL} as template_key, co.title as conference_title
+     from submissions s
+     join conferences co on co.conference_id = s.conference_id
+     left join conference_tracks t on t.track_id = s.track_id
+     where s.submission_id = $1`,
+    [submissionId]
+  );
+  return result.rows[0] || null;
+}
+
+// Everyone who gets a certificate in one of CERTIFICATE_ROLES. Reviewers and
+// session chairs get one per subject area they serve in. `key` identifies a
+// row in links and forms without putting the email address in the URL.
+async function loadCertificateRecipients(conferenceId, role) {
+  let recipients;
+  if (role === "volunteer") {
+    const result = await pool.query("select volunteer_id, name, email from conference_volunteers where conference_id = $1 order by lower(name)", [conferenceId]);
+    recipients = result.rows.map((v) => ({ email: v.email, name: v.name, contextId: v.volunteer_id, area: null }));
+  } else {
+    const column = role === "reviewer" ? "track_reviewers" : "panelists";
+    const result = await pool.query(
+      `select distinct on (t.track_id, lower(p.email)) t.track_id, t.track_name, g.group_name, p.email, u.name
+       from conference_tracks t
+       cross join lateral unnest(t.${column}) as p(email)
+       left join conference_groups g on g.group_id = t.group_id
+       left join users u on lower(u.email) = lower(p.email)
+       where t.conference_id = $1 and p.email <> ''`,
+      [conferenceId]
+    );
+    recipients = result.rows
+      .map((r) => ({ email: r.email, name: r.name, contextId: r.track_id, area: r.group_name ? `${r.group_name}: ${r.track_name}` : r.track_name }))
+      .sort((a, b) => (a.name || a.email).localeCompare(b.name || b.email));
+  }
+  const issued = await pool.query(
+    "select lower(email) as email, context_id, status, file_url from role_certificates where conference_id = $1 and role = $2",
+    [conferenceId, role]
+  );
+  const byPerson = new Map(issued.rows.map((r) => [`${r.context_id}:${r.email}`, r]));
+  return recipients.map((r) => {
+    const certificate = byPerson.get(`${r.contextId}:${r.email.toLowerCase()}`);
+    return {
+      ...r,
+      key: crypto.createHash("sha256").update(`${role}:${r.contextId}:${r.email.toLowerCase()}`).digest("hex").slice(0, 32),
+      status: certificate?.status || null,
+      fileUrl: certificate?.status === "GENERATED" ? certificate.file_url : null,
+    };
+  });
+}
+
+function roleCertificateFields(conferenceTitle, { name, email, paperTitle }) {
+  const fields = {
+    [CANVA_CERTIFICATE_FIELDS.name]: name || email,
+    [CANVA_CERTIFICATE_FIELDS.conferenceTitle]: conferenceTitle,
+  };
+  if (paperTitle) fields[CANVA_CERTIFICATE_FIELDS.paperTitle] = paperTitle;
+  return fields;
+}
+
+async function authorCertificateFields(conferenceTitle, submission) {
+  const authorEmails = [submission.primary_author, ...(submission.co_authors || [])].filter(Boolean);
+  const usersResult = authorEmails.length
+    ? await pool.query("select email, name from users where email = ANY($1)", [authorEmails])
+    : { rows: [] };
+  const nameByEmail = Object.fromEntries(usersResult.rows.map((u) => [u.email, u.name]));
+  return {
+    [CANVA_CERTIFICATE_FIELDS.name]: authorEmails.map((e) => nameByEmail[e] || e).join(", "),
+    [CANVA_CERTIFICATE_FIELDS.conferenceTitle]: conferenceTitle,
+    [CANVA_CERTIFICATE_FIELDS.paperTitle]: submission.title,
+  };
+}
+
+// Every preview creates a design in the connected Canva account, so the same
+// preview is reused for an hour (Canva's own link lasts 24). Holding the
+// promise also means a second click joins the first instead of repeating it.
+const CERTIFICATE_PREVIEW_TTL_MS = 60 * 60 * 1000;
+const CERTIFICATE_PREVIEW_MAX = 200;
+const certificatePreviews = new Map();
+function certificatePreviewUrl(templateId, fields) {
+  const key = JSON.stringify([templateId, fields]);
+  const cached = certificatePreviews.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.url;
+  certificatePreviews.delete(key);
+  if (certificatePreviews.size >= CERTIFICATE_PREVIEW_MAX) certificatePreviews.delete(certificatePreviews.keys().next().value);
+  const url = canva.generateCertificatePdfUrl(templateId, fields);
+  certificatePreviews.set(key, { url, expiresAt: Date.now() + CERTIFICATE_PREVIEW_TTL_MS });
+  url.catch(() => certificatePreviews.delete(key));
+  return url;
+}
+
+// Sends a certificate PDF for viewing in the preview window, or as a download
+// with ?download=1. A certificate already issued is shown as it was issued;
+// otherwise it is made from the template now, without saving or emailing it.
+async function sendCertificatePreview(req, res, { fileUrl, templateId, fields, fileName }) {
+  try {
+    if (!fileUrl && !templateId) {
+      return res.status(400).send("No Canva template is set for this certificate yet. Save the brand template ID on this tab first.");
+    }
+    const pdf = await downloadCertificatePdf(fileUrl || (await certificatePreviewUrl(templateId, await fields())));
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `${req.query.download ? "attachment" : "inline"}; filename="${fileName}.pdf"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    // The app-wide object-src 'none' would stop some browsers' PDF viewers.
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
+    return res.send(pdf);
+  } catch (err) {
+    console.error("Error previewing certificate:", err);
+    return res.status(502).type("text/plain").send(`The preview could not be created. ${err.message}`);
+  }
+}
+
+async function downloadCertificatePdf(url) {
   // STAB-002 (SERVER_STABILITY_AUDIT_REPORT.md): same reasoning as
   // canva.js's own API calls - fetch() has no default timeout, so a
   // Canva download URL that accepts the connection but never responds
@@ -7960,7 +8114,7 @@ async function generateCertificateAndUpload(templateId, fields, publicId) {
   // "Regenerate" - no separate retry loop needed for a single download.
   let pdfResponse;
   try {
-    pdfResponse = await fetch(canvaPdfUrl, { signal: AbortSignal.timeout(30_000) });
+    pdfResponse = await fetch(url, { signal: AbortSignal.timeout(30_000) });
   } catch (err) {
     if (err.name === "TimeoutError" || err.name === "AbortError") {
       throw new Error("Timed out downloading the generated PDF from Canva.");
@@ -7968,7 +8122,14 @@ async function generateCertificateAndUpload(templateId, fields, publicId) {
     throw err;
   }
   if (!pdfResponse.ok) throw new Error(`Could not download the generated PDF from Canva (HTTP ${pdfResponse.status})`);
-  const pdfBuffer = Buffer.from(await pdfResponse.arrayBuffer());
+  return Buffer.from(await pdfResponse.arrayBuffer());
+}
+
+// Runs an autofill -> export against the given Brand Template, downloads
+// the (24h-only) result, and re-uploads it to Cloudinary for a permanent
+// URL. Shared by every certificate category below.
+async function generateCertificateAndUpload(templateId, fields, publicId) {
+  const pdfBuffer = await downloadCertificatePdf(await canva.generateCertificatePdfUrl(templateId, fields));
   const uploadResult = await uploadBufferToCloudinary(pdfBuffer, {
     resource_type: "raw",
     folder: "certificates",
@@ -7997,7 +8158,7 @@ async function generateCertificateAndUpload(templateId, fields, publicId) {
 // this constant is ever sourced from configurable input later.
 const CERTIFICATE_RESERVATION_STALE_AFTER_MINUTES = 5;
 
-async function generateAndEmailRoleCertificate({ conferenceId, role, email, contextId, templateId, conferenceTitle, roleLabel, paperTitle }) {
+async function generateAndEmailRoleCertificate({ conferenceId, role, email, recipientName, contextId, templateId, conferenceTitle, roleLabel, paperTitle, onError }) {
   if (!email) return "skipped";
   try {
     // Atomic reservation: this INSERT only succeeds (returns a row) if no
@@ -8025,13 +8186,9 @@ async function generateAndEmailRoleCertificate({ conferenceId, role, email, cont
     const name =
       role === "invited_speaker"
         ? (await pool.query("select name from invitees where conference_id = $1 and lower(email) = lower($2) limit 1", [conferenceId, email])).rows[0]?.name
-        : await getUserDisplayName(email);
+        : recipientName || (await getUserDisplayName(email));
 
-    const fields = {
-      [CANVA_CERTIFICATE_FIELDS.name]: name || email,
-      [CANVA_CERTIFICATE_FIELDS.conferenceTitle]: conferenceTitle,
-    };
-    if (paperTitle) fields[CANVA_CERTIFICATE_FIELDS.paperTitle] = paperTitle;
+    const fields = roleCertificateFields(conferenceTitle, { name, email, paperTitle });
 
     const safeEmail = email.replace(/[^a-zA-Z0-9]/g, "_");
     const fileUrl = await generateCertificateAndUpload(templateId, fields, `${role}-${contextId}-${safeEmail}-certificate`);
@@ -8059,6 +8216,7 @@ async function generateAndEmailRoleCertificate({ conferenceId, role, email, cont
     return "generated";
   } catch (err) {
     console.error(`Error generating ${role} certificate for ${email} (conference ${conferenceId}, context ${contextId}):`, err);
+    onError?.(err);
     // Clean up the reservation on a graceful failure (e.g. Canva/Cloudinary
     // error) so no stuck 'GENERATING' row is left behind - preserves the
     // existing "no partial writes on failure" guarantee. A row only
@@ -8081,10 +8239,9 @@ async function generateAndEmailRoleCertificate({ conferenceId, role, email, cont
 // reason, instead of being deleted - specifically so a chair can see why
 // a certificate didn't generate and retry it from the Manage Certificates
 // page, rather than needing to read the server log.
-async function generateAndEmailAuthorCertificate(conferenceId, conferenceTitle, submission) {
-  const templateId = submission.submission_status === "Poster Scored" ? CANVA_TEMPLATE_IDS.poster : CANVA_TEMPLATE_IDS.paper;
+async function generateAndEmailAuthorCertificate(conferenceId, conferenceTitle, submission, templateId) {
   if (!templateId) {
-    const message = `No certificate template is configured for "${submission.submission_status}" submissions yet. Ask an Admin to set it up on the Admin page.`;
+    const message = "No Canva template is set for this track yet. Save the brand template ID on this tab, then generate again.";
     await pool.query(
       `insert into certificates (conference_id, submission_id, status, error_message)
        values ($1, $2, 'FAILED', $3)
@@ -8118,23 +8275,12 @@ async function generateAndEmailAuthorCertificate(conferenceId, conferenceTitle, 
     );
     if (reservation.rows.length === 0) return "skipped";
 
-    const authorEmails = [submission.primary_author, ...(submission.co_authors || [])].filter(Boolean);
-    const usersResult = authorEmails.length
-      ? await pool.query("select email, name from users where email = ANY($1)", [authorEmails])
-      : { rows: [] };
-    const nameByEmail = Object.fromEntries(usersResult.rows.map((u) => [u.email, u.name]));
-    const combinedName = authorEmails.map((e) => nameByEmail[e] || e).join(", ");
-
     // The export URL Canva returns is only valid for 24 hours, so it's
     // downloaded and re-uploaded to Cloudinary right away - that
     // permanent URL is what actually gets stored and served.
     const fileUrl = await generateCertificateAndUpload(
       templateId,
-      {
-        [CANVA_CERTIFICATE_FIELDS.name]: combinedName,
-        [CANVA_CERTIFICATE_FIELDS.conferenceTitle]: conferenceTitle,
-        [CANVA_CERTIFICATE_FIELDS.paperTitle]: submission.title,
-      },
+      await authorCertificateFields(conferenceTitle, submission),
       `${submission.submission_id}-certificate`
     );
 
@@ -8169,19 +8315,18 @@ async function generateAndEmailAuthorCertificate(conferenceId, conferenceTitle, 
   }
 }
 
-// One button drives four certificate categories, all gated on the matching
-// CANVA_TEMPLATE_IDS entry being configured (several start out empty until
-// their Brand Template exists in Canva - see the comment on
+// One button drives every certificate category, each gated on a template
+// being set for it (on the Manage Certificates page, or in .env - see
 // CANVA_TEMPLATE_IDS). Every category is independently idempotent
 // (certificates / role_certificates), so re-clicking this for a conference
-// only ever fills in whatever is still missing across all four.
+// only ever fills in whatever is still missing.
 app.post("/chair/dashboard/enable-pdf-download/:id", checkChairAuth, conferenceOperationCooldown("enable-pdf-download", 30), async (req, res) => {
   if (!(await chairOwnsConference(req.user.email, req.params.id))) {
     return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
   }
 
   const conferenceId = req.params.id;
-  const counts = { authors: 0, reviewers: 0, sessionChairs: 0, invitedSpeakers: 0 };
+  const counts = { authors: 0, reviewer: 0, session_chair: 0, volunteer: 0, invitedSpeakers: 0 };
   const failures = [];
   // STAB-004: bounds how many recipients this one request will attempt -
   // see CERTIFICATE_BATCH_REQUEST_LIMIT's own comment above.
@@ -8192,10 +8337,14 @@ app.post("/chair/dashboard/enable-pdf-download/:id", checkChairAuth, conferenceO
     const conferenceResult = await pool.query("select title from conferences where conference_id = $1", [conferenceId]);
     const conferenceTitle = conferenceResult.rows[0]?.title || "";
 
-    // --- Authors: Poster Scored -> the poster template, Presentation Completed -> the paper template ---
+    const templates = await loadCertificateTemplates(conferenceId);
+
+    // --- Authors: each paper uses its track's template ---
     const eligibleSubmissions = await pool.query(
-      `select s.submission_id, s.title, s.paper_number, s.primary_author, s.co_authors, s.submission_status
+      `select s.submission_id, s.title, s.paper_number, s.primary_author, s.co_authors, s.submission_status,
+              ${CERTIFICATE_TEMPLATE_KEY_SQL} as template_key
        from submissions s
+       left join conference_tracks t on t.track_id = s.track_id
        left join certificates c on c.submission_id = s.submission_id
        where s.conference_id = $1
          and s.submission_status in ('Poster Scored', 'Presentation Completed')
@@ -8204,66 +8353,55 @@ app.post("/chair/dashboard/enable-pdf-download/:id", checkChairAuth, conferenceO
     );
 
     for (const submission of eligibleSubmissions.rows) {
+      const templateId = submissionTemplateId(templates, submission);
       if (attemptsThisRequest >= CERTIFICATE_BATCH_REQUEST_LIMIT) { limitReached = true; break; }
-      attemptsThisRequest++;
-      const outcome = await generateAndEmailAuthorCertificate(conferenceId, conferenceTitle, submission);
+      // A paper whose track has no template fails without calling Canva, so
+      // it must not use up the limit on every click.
+      if (templateId) attemptsThisRequest++;
+      const outcome = await generateAndEmailAuthorCertificate(conferenceId, conferenceTitle, submission, templateId);
       if (outcome === "generated") counts.authors++;
       if (outcome === "failed") failures.push(`submission ${submission.submission_id}`);
       // Keep going - one submission's Canva/Cloudinary failure shouldn't
       // block the rest of the batch (now visible on the Manage
       // Certificates page instead of only in the server log).
-      if (outcome !== "skipped") await sleep(CERTIFICATE_BATCH_PACING_MS);
+      if (templateId && outcome !== "skipped") await sleep(CERTIFICATE_BATCH_PACING_MS);
     }
 
-    // --- Reviewers and Session Chairs: one certificate per (Subject Area, person) ---
-    if (!limitReached && (CANVA_TEMPLATE_IDS.reviewer || CANVA_TEMPLATE_IDS.session_chair)) {
-      const tracks = await pool.query("select track_id, track_reviewers, panelists from conference_tracks where conference_id = $1", [conferenceId]);
-
-      outerTrackLoop:
-      for (const track of tracks.rows) {
-        if (CANVA_TEMPLATE_IDS.reviewer) {
-          for (const email of track.track_reviewers || []) {
-            if (attemptsThisRequest >= CERTIFICATE_BATCH_REQUEST_LIMIT) { limitReached = true; break outerTrackLoop; }
-            attemptsThisRequest++;
-            const outcome = await generateAndEmailRoleCertificate({
-              conferenceId,
-              role: "reviewer",
-              email,
-              contextId: track.track_id,
-              templateId: CANVA_TEMPLATE_IDS.reviewer,
-              conferenceTitle,
-              roleLabel: "Reviewer",
-            });
-            if (outcome === "generated") counts.reviewers++;
-            if (outcome === "failed") failures.push(`reviewer ${email}`);
-            if (outcome !== "skipped") await sleep(CERTIFICATE_BATCH_PACING_MS);
-          }
-        }
-        if (CANVA_TEMPLATE_IDS.session_chair) {
-          for (const email of track.panelists || []) {
-            if (attemptsThisRequest >= CERTIFICATE_BATCH_REQUEST_LIMIT) { limitReached = true; break outerTrackLoop; }
-            attemptsThisRequest++;
-            const outcome = await generateAndEmailRoleCertificate({
-              conferenceId,
-              role: "session_chair",
-              email,
-              contextId: track.track_id,
-              templateId: CANVA_TEMPLATE_IDS.session_chair,
-              conferenceTitle,
-              roleLabel: "Session Chair",
-            });
-            if (outcome === "generated") counts.sessionChairs++;
-            if (outcome === "failed") failures.push(`session chair ${email}`);
-            if (outcome !== "skipped") await sleep(CERTIFICATE_BATCH_PACING_MS);
-          }
-        }
+    // --- Reviewers and Session Chairs (one per Subject Area they serve in), Volunteers ---
+    // People who already have theirs are left out before the limit is
+    // counted, or a long list of them would use it up on every click.
+    for (const [role, { label }] of Object.entries(CERTIFICATE_ROLES)) {
+      const templateId = roleTemplateId(templates, role);
+      if (limitReached || !templateId) continue;
+      const pending = (await loadCertificateRecipients(conferenceId, role)).filter((r) => r.status !== "GENERATED");
+      for (const recipient of pending) {
+        if (attemptsThisRequest >= CERTIFICATE_BATCH_REQUEST_LIMIT) { limitReached = true; break; }
+        attemptsThisRequest++;
+        const outcome = await generateAndEmailRoleCertificate({
+          conferenceId,
+          role,
+          email: recipient.email,
+          recipientName: recipient.name,
+          contextId: recipient.contextId,
+          templateId,
+          conferenceTitle,
+          roleLabel: label,
+        });
+        if (outcome === "generated") counts[role]++;
+        if (outcome === "failed") failures.push(`${label.toLowerCase()} ${recipient.email}`);
+        if (outcome !== "skipped") await sleep(CERTIFICATE_BATCH_PACING_MS);
       }
     }
 
     // --- Invited Speakers: one certificate per invited talk submission ---
     if (!limitReached && CANVA_TEMPLATE_IDS.invited_speaker) {
       const invitedTalks = await pool.query(
-        "select paper_id, invitee_email, title from invited_talk_submissions where conference_id = $1",
+        `select i.paper_id, i.invitee_email, i.title from invited_talk_submissions i
+         where i.conference_id = $1
+           and not exists (
+             select 1 from role_certificates rc
+             where rc.conference_id = i.conference_id and rc.role = 'invited_speaker' and rc.status = 'GENERATED'
+               and rc.context_id = i.paper_id::text and lower(rc.email) = lower(i.invitee_email))`,
         [conferenceId]
       );
       for (const talk of invitedTalks.rows) {
@@ -8287,8 +8425,9 @@ app.post("/chair/dashboard/enable-pdf-download/:id", checkChairAuth, conferenceO
 
     const parts = [];
     if (counts.authors) parts.push(`${counts.authors} author(s)`);
-    if (counts.reviewers) parts.push(`${counts.reviewers} reviewer(s)`);
-    if (counts.sessionChairs) parts.push(`${counts.sessionChairs} session chair(s)`);
+    for (const [role, { label }] of Object.entries(CERTIFICATE_ROLES)) {
+      if (counts[role]) parts.push(`${counts[role]} ${label.toLowerCase()}(s)`);
+    }
     if (counts.invitedSpeakers) parts.push(`${counts.invitedSpeakers} invited speaker(s)`);
     const summary = parts.length ? parts.join(", ") : "0 recipients";
     const failureNote = failures.length ? ` (${failures.length} failed - see the status column below for details)` : "";
@@ -8307,11 +8446,19 @@ app.post("/chair/dashboard/enable-pdf-download/:id", checkChairAuth, conferenceO
   }
 });
 
-// Shows every eligible submission's author-certificate status (including
-// a human-readable failure reason, now that generateAndEmailAuthorCertificate
-// leaves a FAILED row behind instead of deleting it) alongside the bulk
-// "Enable PDF Download" trigger. Replaces that button's old home directly
-// on the chair dashboard.
+function certificateStatusLabel(status, errorMessage) {
+  return status === "GENERATED" ? "Generated" :
+    status === "GENERATING" ? "Generating…" :
+    status === "FAILED" ? `Failed: ${errorMessage || "Unknown error"}` :
+    "Not Yet Generated";
+}
+
+const certificatesPageUrl = (conferenceId, tab, message) =>
+  `/chair/dashboard/manage-certificates/${conferenceId}?${tab ? `tab=${encodeURIComponent(tab)}&` : ""}message=${encodeURIComponent(message)}`;
+
+// One tab per track listing its accepted papers (with the certificate status,
+// including the reason when one failed), then Reviewers, Session Chairs and
+// Volunteers. Each tab holds its own Canva template id.
 app.get("/chair/dashboard/manage-certificates/:id", checkChairAuth, async (req, res) => {
   if (!(await chairOwnsConference(req.user.email, req.params.id))) {
     return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
@@ -8328,34 +8475,60 @@ app.get("/chair/dashboard/manage-certificates/:id", checkChairAuth, async (req, 
       return res.redirect("/chair/dashboard?message=Conference not found.");
     }
 
-    const rowsResult = await pool.query(
-      `select s.submission_id, s.paper_number, s.title, s.submission_status, c.status as certificate_status, c.error_message
-       from submissions s
-       left join certificates c on c.submission_id = s.submission_id
-       where s.conference_id = $1 and s.submission_status in ('Poster Scored', 'Presentation Completed')
-       order by s.paper_number`,
+    const templates = await loadCertificateTemplates(conferenceId);
+    const tracksResult = await pool.query(
+      `select distinct ${CERTIFICATE_TEMPLATE_KEY_SQL} as key, coalesce(g.group_name, t.track_name) as name
+       from conference_tracks t
+       left join conference_groups g on g.group_id = t.group_id
+       where t.conference_id = $1
+       order by name`,
       [conferenceId]
     );
+    const rowsResult = await pool.query(
+      `select s.submission_id, s.paper_number, s.title, s.submission_status, t.track_name,
+              ${CERTIFICATE_TEMPLATE_KEY_SQL} as template_key, t.group_id, c.status as certificate_status, c.error_message
+       from submissions s
+       left join conference_tracks t on t.track_id = s.track_id
+       left join certificates c on c.submission_id = s.submission_id
+       where s.conference_id = $1 and s.submission_status = ANY($2)
+       order by s.paper_number`,
+      [conferenceId, ACCEPTED_LINEAGE_STATUSES]
+    );
 
-    const certificates = rowsResult.rows.map((r) => {
-      const statusLabel =
-        r.certificate_status === "GENERATED" ? "Generated" :
-        r.certificate_status === "GENERATING" ? "Generating…" :
-        r.certificate_status === "FAILED" ? `Failed: ${r.error_message || "Unknown error"}` :
-        "Not Yet Generated";
-      return {
+    const tabs = tracksResult.rows.map((t) => ({ key: t.key, label: t.name || "Unnamed Track", papers: [] }));
+    const tabByKey = new Map(tabs.map((t) => [t.key, t]));
+    for (const r of rowsResult.rows) {
+      if (!tabByKey.has(r.template_key)) {
+        const tab = { key: r.template_key, label: "No Track", papers: [] };
+        tabs.push(tab);
+        tabByKey.set(tab.key, tab);
+      }
+      tabByKey.get(r.template_key).papers.push({
         submissionId: r.submission_id,
         paperId: formatPaperId(r.paper_number) || "—",
         title: r.title,
-        statusLabel,
-        canRegenerate: r.certificate_status === "FAILED",
-      };
-    });
+        subjectArea: r.group_id ? r.track_name : null,
+        submissionStatus: r.submission_status,
+        statusLabel: certificateStatusLabel(r.certificate_status, r.error_message),
+        generated: r.certificate_status === "GENERATED",
+        canGenerate: CERTIFICATE_ELIGIBLE_STATUSES.includes(r.submission_status) && !["GENERATED", "GENERATING"].includes(r.certificate_status),
+        failed: r.certificate_status === "FAILED",
+      });
+    }
+    for (const [role, { tab: label }] of Object.entries(CERTIFICATE_ROLES)) {
+      const people = await loadCertificateRecipients(conferenceId, role);
+      tabs.push({ key: role, label, role, people: people.map((p) => ({ ...p, statusLabel: certificateStatusLabel(p.status) })) });
+    }
+    for (const tab of tabs) {
+      tab.templateId = templates[tab.key] || "";
+      tab.hasDefaultTemplate = Boolean(tab.role ? CANVA_TEMPLATE_IDS[tab.role] : CANVA_TEMPLATE_IDS.poster && CANVA_TEMPLATE_IDS.paper);
+    }
 
     res.render("chair/manage-certificates.ejs", {
       user: req.user,
       conference,
-      certificates,
+      tabs,
+      activeTab: tabs.some((t) => t.key === req.query.tab) ? req.query.tab : tabs[0].key,
       message: req.query.message || null,
     });
   } catch (err) {
@@ -8364,8 +8537,148 @@ app.get("/chair/dashboard/manage-certificates/:id", checkChairAuth, async (req, 
   }
 });
 
-// Re-runs certificate generation (Canva + Cloudinary + the author email)
-// for exactly one submission - the "Regenerate" action next to a FAILED
+const certificateFileName = (text) => `certificate-${String(text).replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-|-$/g, "") || "preview"}`;
+
+// Available for a paper at any status, unlike generating the certificate.
+app.get("/chair/dashboard/certificate-preview/:id", checkChairAuth, async (req, res) => {
+  const submission = await loadCertificateSubmission(req.params.id).catch(() => null);
+  if (!submission) return res.status(404).send("Submission not found.");
+  if (!(await chairOwnsConference(req.user.email, submission.conference_id))) {
+    return res.status(403).send("You are not authorized to manage this conference.");
+  }
+  const issued = (await pool.query("select file_url from certificates where submission_id = $1 and status = 'GENERATED'", [submission.submission_id])).rows[0];
+  return sendCertificatePreview(req, res, {
+    fileUrl: issued?.file_url,
+    templateId: submissionTemplateId(await loadCertificateTemplates(submission.conference_id), submission),
+    fields: () => authorCertificateFields(submission.conference_title || "", submission),
+    fileName: certificateFileName(formatPaperId(submission.paper_number) || "preview"),
+  });
+});
+
+// Resolves the conference, role and person named by a role-certificate link.
+async function findCertificateRecipient(req) {
+  const { id: conferenceId, role, key } = req.params;
+  if (!Object.hasOwn(CERTIFICATE_ROLES, role) || !(await chairOwnsConference(req.user.email, conferenceId))) return null;
+  const recipient = (await loadCertificateRecipients(conferenceId, role)).find((r) => r.key === key);
+  if (!recipient) return null;
+  const conference = (await pool.query("select title from conferences where conference_id = $1", [conferenceId])).rows[0];
+  return {
+    ...recipient,
+    conferenceTitle: conference?.title || "",
+    templateId: roleTemplateId(await loadCertificateTemplates(conferenceId), role),
+  };
+}
+
+app.get("/chair/dashboard/role-certificate/:id/:role/:key/preview", checkChairAuth, async (req, res) => {
+  const recipient = await findCertificateRecipient(req);
+  if (!recipient) return res.status(404).send("This person is not on the list.");
+  return sendCertificatePreview(req, res, {
+    ...recipient,
+    fields: () => roleCertificateFields(recipient.conferenceTitle, recipient),
+    fileName: certificateFileName(`${req.params.role} ${recipient.name || ""}`),
+  });
+});
+
+app.post("/chair/dashboard/role-certificate/:id/:role/:key/generate", checkChairAuth, async (req, res) => {
+  const { id: conferenceId, role } = req.params;
+  const recipient = await findCertificateRecipient(req);
+  if (!recipient) return res.redirect("/chair/dashboard?message=" + encodeURIComponent("This person is not on the list."));
+  const back = (message) => res.redirect(certificatesPageUrl(conferenceId, role, message));
+  if (!recipient.templateId) return back("No Canva template is set for this certificate yet. Save the brand template ID on this tab first.");
+  let reason = "";
+  const outcome = await generateAndEmailRoleCertificate({
+    conferenceId,
+    role,
+    email: recipient.email,
+    recipientName: recipient.name,
+    contextId: recipient.contextId,
+    templateId: recipient.templateId,
+    conferenceTitle: recipient.conferenceTitle,
+    roleLabel: CERTIFICATE_ROLES[role].label,
+    onError: (err) => { reason = err.message; },
+  });
+  return back(
+    outcome === "generated" ? "Certificate generated and emailed successfully." :
+    outcome === "skipped" ? "The certificate is already generated, or another attempt is already in progress." :
+    `The certificate could not be generated. ${reason}`
+  );
+});
+
+app.post("/chair/dashboard/certificate-template/:id", checkChairAuth, async (req, res) => {
+  const conferenceId = req.params.id;
+  if (!(await chairOwnsConference(req.user.email, conferenceId))) {
+    return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+  }
+  const key = String(req.body?.template_key || "");
+  const back = (message) => res.redirect(certificatesPageUrl(conferenceId, key, message));
+  try {
+    const trackKeys = (await pool.query(`select ${CERTIFICATE_TEMPLATE_KEY_SQL} as key from conference_tracks t where t.conference_id = $1`, [conferenceId])).rows;
+    if (key !== "none" && !Object.hasOwn(CERTIFICATE_ROLES, key) && !trackKeys.some((t) => t.key === key)) return back("Unknown track.");
+    if (!String(req.body.brand_template_id || "").trim()) {
+      await pool.query("delete from certificate_templates where conference_id = $1 and template_key = $2", [conferenceId, key]);
+      return back("Template removed.");
+    }
+    const templateId = parseBrandTemplateId(req.body.brand_template_id);
+    if (!templateId) return back("That is not a valid Canva brand template ID.");
+    await pool.query(
+      `insert into certificate_templates (conference_id, template_key, brand_template_id) values ($1,$2,$3)
+       on conflict (conference_id, template_key) do update set brand_template_id = excluded.brand_template_id`,
+      [conferenceId, key, templateId]
+    );
+    return back("Template saved. Use the preview to check it.");
+  } catch (err) {
+    console.error("Error saving certificate template:", err);
+    return back("The template could not be saved. Please try again.");
+  }
+});
+
+const MAX_VOLUNTEERS_PER_REQUEST = 500;
+
+// Takes one volunteer per line: "Name, email". Nothing is added if any line
+// is wrong, so the chair can fix it and submit the same list again.
+app.post("/chair/dashboard/volunteers/:id", checkChairAuth, async (req, res) => {
+  const conferenceId = req.params.id;
+  if (!(await chairOwnsConference(req.user.email, conferenceId))) {
+    return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+  }
+  const back = (message) => res.redirect(certificatesPageUrl(conferenceId, "volunteer", message));
+  const lines = String(req.body?.volunteers || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return back("Please enter at least one volunteer.");
+  if (lines.length > MAX_VOLUNTEERS_PER_REQUEST) return back(`Please add at most ${MAX_VOLUNTEERS_PER_REQUEST} volunteers at a time.`);
+  const names = [];
+  const emails = [];
+  for (const line of lines) {
+    const match = line.match(/^(.{1,200}?)\s*[,\t]\s*([^\s,@]+@[^\s,@]+\.[^\s,@]+)$/);
+    if (!match) return back(`No volunteers were added. Please write this line as "Name, email": ${line.slice(0, 100)}`);
+    names.push(match[1].trim());
+    emails.push(match[2].toLowerCase());
+  }
+  try {
+    const added = await pool.query(
+      `insert into conference_volunteers (conference_id, name, email)
+       select $1, v.name, v.email from unnest($2::text[], $3::text[]) as v(name, email)
+       on conflict (conference_id, lower(email)) do nothing`,
+      [conferenceId, names, emails]
+    );
+    const repeated = lines.length - added.rowCount;
+    return back(`${added.rowCount} volunteer(s) added.${repeated ? ` ${repeated} already on the list.` : ""}`);
+  } catch (err) {
+    console.error("Error adding volunteers:", err);
+    return back("The volunteers could not be added. Please try again.");
+  }
+});
+
+app.post("/chair/dashboard/volunteers/:id/:volunteerId/delete", checkChairAuth, async (req, res) => {
+  const { id: conferenceId, volunteerId } = req.params;
+  if (!(await chairOwnsConference(req.user.email, conferenceId))) {
+    return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+  }
+  await pool.query("delete from conference_volunteers where conference_id = $1 and volunteer_id::text = $2", [conferenceId, volunteerId]);
+  return res.redirect(certificatesPageUrl(conferenceId, "volunteer", "Volunteer removed."));
+});
+
+// Generates the certificate (Canva + Cloudinary + the author email) for
+// exactly one submission - the "Generate"/"Regenerate" action in a paper's
 // row on the Manage Certificates page. Shares generateAndEmailAuthorCertificate
 // with the bulk route above, so a regenerated certificate is held to the
 // exact same reservation/idempotency guarantees.
@@ -8383,30 +8696,26 @@ app.post("/chair/dashboard/regenerate-certificate/:id", checkChairAuth, conferen
   // the failure happened before or after it was loaded.
   let submission;
   try {
-    const submissionResult = await pool.query(
-      "select submission_id, conference_id, title, primary_author, co_authors, submission_status from submissions where submission_id = $1",
-      [req.params.id]
-    );
-    submission = submissionResult.rows[0];
+    submission = await loadCertificateSubmission(req.params.id);
     if (!submission) {
       return res.redirect("/chair/dashboard?message=" + encodeURIComponent("Submission not found."));
     }
     if (!(await chairOwnsConference(req.user.email, submission.conference_id))) {
       return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
     }
-    if (!["Poster Scored", "Presentation Completed"].includes(submission.submission_status)) {
-      return res.redirect(`/chair/dashboard/manage-certificates/${submission.conference_id}?message=` + encodeURIComponent("This submission is not yet eligible for a certificate."));
+    if (!CERTIFICATE_ELIGIBLE_STATUSES.includes(submission.submission_status)) {
+      return res.redirect(certificatesPageUrl(submission.conference_id, submission.template_key, "This submission is not yet eligible for a certificate."));
     }
 
-    const conferenceResult = await pool.query("select title from conferences where conference_id = $1", [submission.conference_id]);
-    const conferenceTitle = conferenceResult.rows[0]?.title || "";
-
-    const outcome = await generateAndEmailAuthorCertificate(submission.conference_id, conferenceTitle, submission);
+    const templates = await loadCertificateTemplates(submission.conference_id);
+    const outcome = await generateAndEmailAuthorCertificate(
+      submission.conference_id, submission.conference_title || "", submission, submissionTemplateId(templates, submission)
+    );
     const message =
-      outcome === "generated" ? "Certificate regenerated and emailed successfully." :
+      outcome === "generated" ? "Certificate generated and emailed successfully." :
       outcome === "skipped" ? "The certificate is already generated, or another attempt is already in progress." :
-      "Certificate generation failed again - see the status below for details.";
-    return res.redirect(`/chair/dashboard/manage-certificates/${submission.conference_id}?message=${encodeURIComponent(message)}`);
+      "Certificate generation failed - see the status below for details.";
+    return res.redirect(certificatesPageUrl(submission.conference_id, submission.template_key, message));
   } catch (err) {
     console.error("Error regenerating certificate:", err);
     const fallback = submission?.conference_id
@@ -10855,6 +11164,114 @@ app.get("/chair/dashboard/registrations/:id", checkChairAuth, async (req, res) =
   } catch (err) {
     console.error("Error loading registrations dashboard:", err);
     return res.redirect("/chair/dashboard?message=Error loading registrations.");
+  }
+});
+
+// What the public online-poster page and the printed poster show. Null unless
+// the paper is registered, so the titles of other papers are never exposed.
+// Email addresses are left out on purpose: the page is open to anyone.
+async function loadOnlinePoster(submissionId) {
+  const result = await pool.query(
+    `select s.submission_id, s.conference_id, s.title, s.paper_number, s.primary_author, s.co_authors,
+            c.title as conference_title, t.track_name, g.group_name, r.link_to_video, r.presenting_author
+     from submissions s
+     join registration r on r.submission_id = s.submission_id
+     join conferences c on c.conference_id = s.conference_id
+     left join conference_tracks t on t.track_id = s.track_id
+     left join conference_groups g on g.group_id = t.group_id
+     where s.submission_id::text = $1`,
+    [String(submissionId).toLowerCase()]
+  );
+  const paper = result.rows[0];
+  if (!paper) return null;
+
+  const emails = [paper.primary_author, ...(paper.co_authors || [])].filter(Boolean);
+  const lowered = emails.map((e) => e.toLowerCase());
+  const details = await pool.query("select lower(email) as email, name, bio, photo_url from registration_co_authors where submission_id = $1", [paper.submission_id]);
+  const users = await pool.query("select lower(email) as email, name from users where lower(email) = ANY($1)", [lowered]);
+  const detailByEmail = Object.fromEntries(details.rows.map((d) => [d.email, d]));
+  const nameByEmail = Object.fromEntries(users.rows.map((u) => [u.email, u.name]));
+
+  return {
+    submissionId: paper.submission_id,
+    conferenceId: paper.conference_id,
+    conferenceTitle: paper.conference_title || "",
+    paperId: formatPaperId(paper.paper_number) || "—",
+    title: paper.title,
+    track: paper.group_name ? `${paper.group_name}: ${paper.track_name}` : paper.track_name,
+    videoLink: /^https?:\/\//i.test(paper.link_to_video || "") ? paper.link_to_video : null,
+    driveVideoId: driveFileIdFromLink(paper.link_to_video),
+    authors: lowered.map((email, i) => ({
+      name: detailByEmail[email]?.name || nameByEmail[email] || (i === 0 ? "Primary Author" : "Co-Author"),
+      role: i === 0 ? "Primary Author" : "Co-Author",
+      presenting: paper.presenting_author?.toLowerCase() === email,
+      bio: detailByEmail[email]?.bio || null,
+      photoUrl: detailByEmail[email]?.photo_url || null,
+    })),
+  };
+}
+
+// Public: the QR code on the printed poster opens this page.
+app.get("/online-poster/:id", async (req, res) => {
+  const poster = await loadOnlinePoster(req.params.id);
+  if (!poster) return res.status(404).render("error.ejs");
+  return res.render("online-poster.ejs", { poster });
+});
+
+// Plays the registration video through this server: a Drive link is a web
+// page, not a video file, so a player cannot open it directly. Only the
+// video registered for this paper can be requested.
+app.get("/online-poster/:id/video", async (req, res) => {
+  const poster = await loadOnlinePoster(req.params.id);
+  if (!poster?.driveVideoId) return res.status(404).end();
+  const range = /^bytes=\d*-\d*$/.test(req.headers.range || "") ? req.headers.range : undefined;
+  const controller = new AbortController();
+  res.on("close", () => controller.abort());
+  try {
+    const upstream = await openDriveFile(poster.driveVideoId, { range, signal: controller.signal });
+    if (![200, 206, 416].includes(upstream.status)) {
+      await upstream.body?.cancel();
+      console.error(`Drive returned HTTP ${upstream.status} for the video of submission ${poster.submissionId}`);
+      return res.status(502).end();
+    }
+    res.status(upstream.status);
+    for (const header of ["content-length", "content-range"]) {
+      if (upstream.headers.get(header)) res.setHeader(header, upstream.headers.get(header));
+    }
+    res.setHeader("Accept-Ranges", "bytes");
+    const type = upstream.headers.get("content-type") || "";
+    res.setHeader("Content-Type", type.startsWith("video/") ? type : "video/mp4");
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    return await pipeline(Readable.fromWeb(upstream.body), res);
+  } catch (err) {
+    // The viewer closing the page or seeking ends the request early.
+    if (controller.signal.aborted || err.code === "ERR_STREAM_PREMATURE_CLOSE") return;
+    console.error("Error streaming the poster video:", err);
+    if (!res.headersSent) return res.status(502).end();
+    res.destroy();
+  }
+});
+
+// A 2 ft x 3 ft PDF with a QR code for the paper's online-poster page.
+app.get("/chair/dashboard/poster/:id", checkChairAuth, async (req, res) => {
+  try {
+    const poster = await loadOnlinePoster(req.params.id);
+    if (!poster) return res.redirect("/chair/dashboard?message=This paper is not registered yet.");
+    if (!(await chairOwnsConference(req.user.email, poster.conferenceId))) {
+      return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+    }
+    const pdf = createPosterPdf({
+      ...poster,
+      authors: poster.authors.map((a) => a.name),
+      url: `${getAppUrl() || "https://cmt.dei.ac.in"}/online-poster/${poster.submissionId}`,
+    });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="poster-${poster.paperId.replace(/\D/g, "") || "paper"}.pdf"`);
+    return await pipeline(pdf, res);
+  } catch (err) {
+    console.error("Error creating poster:", err);
+    if (res.headersSent) return res.destroy();
+    return res.redirect("/chair/dashboard?message=Error creating the poster.");
   }
 });
 

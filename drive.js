@@ -51,6 +51,46 @@ async function getAccessToken() {
   return data.access_token;
 }
 
+// The file id in a Google Drive link, or null if it is some other link.
+export function driveFileIdFromLink(link) {
+  let url;
+  try {
+    url = new URL(String(link || ""));
+  } catch {
+    return null;
+  }
+  if (url.hostname !== "drive.google.com") return null;
+  const id = url.pathname.match(/\/d\/([\w-]+)/)?.[1] || url.searchParams.get("id");
+  return id && /^[\w-]+$/.test(id) ? id : null;
+}
+
+// A viewer's player asks for a video in many small ranges, so the access
+// token is kept for as long as Google says it is valid.
+let streamToken = null;
+async function getStreamToken() {
+  if (!streamToken || streamToken.expiresAt < Date.now()) {
+    streamToken = { value: await getAccessToken(), expiresAt: Date.now() + 50 * 60 * 1000 };
+  }
+  return streamToken.value;
+}
+
+// Opens a Drive file for streaming and returns the raw fetch Response.
+// `range` is the browser's own Range header, which is what makes seeking work.
+export async function openDriveFile(fileId, { range, signal } = {}) {
+  if (process.env.SKIP_AUTOLISTEN === "1") {
+    const body = `video:${fileId}`;
+    return range
+      ? new Response(body.slice(0, 5), { status: 206, headers: { "content-type": "video/mp4", "content-length": "5", "content-range": `bytes 0-4/${body.length}` } })
+      : new Response(body, { status: 200, headers: { "content-type": "video/mp4", "content-length": String(body.length) } });
+  }
+  const res = await fetch(`${API}/files/${fileId}?alt=media&supportsAllDrives=true`, {
+    headers: { Authorization: `Bearer ${await getStreamToken()}`, ...(range ? { Range: range } : {}) },
+    signal,
+  });
+  if (res.status === 401) streamToken = null;
+  return res;
+}
+
 async function assertOk(res, what) {
   if (res.ok) return res;
   const data = await res.json().catch(() => ({}));

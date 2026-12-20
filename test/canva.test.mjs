@@ -521,7 +521,7 @@ test("Manage Certificates page shows FAILED rows with their reason and a Regener
 
     const regenRes = await fetch(base + `/chair/dashboard/regenerate-certificate/${paperSubmissionId}`, { method: "POST", redirect: "manual", headers: { Authorization: `Bearer ${certChairToken}` } });
     assert.equal(regenRes.status, 302);
-    assert.match(decodeURIComponent(regenRes.headers.get("location")), /failed again/);
+    assert.match(decodeURIComponent(regenRes.headers.get("location")), /generation failed/);
 
     const row = await pool.query("select status, error_message from certificates where submission_id = $1", [paperSubmissionId]);
     assert.equal(row.rows[0].status, "FAILED", "a FAILED row must be immediately reclaimable by Regenerate, not stuck waiting out the staleness window");
@@ -568,6 +568,109 @@ test("enable-pdf-download: a reviewer who already has a GENERATED role certifica
       [conferenceId]
     );
     assert.deepEqual(roleCertRows.rows, [{ role: "reviewer", email: "cert-reviewer-1@example.com" }], "the pre-existing row must be untouched, and nothing new written for anyone else (their attempts all failed)");
+  } finally {
+    await cleanupConference(conferenceId, trackId);
+  }
+});
+
+// Answers Canva's autofill, export and PDF download, and lets this test's own
+// requests to the local server through. Records the autofill bodies.
+async function withFakeCanva(fn) {
+  const originalFetch = globalThis.fetch;
+  const autofills = [];
+  const json = (body) => new Response(JSON.stringify(body), { status: 200 });
+  globalThis.fetch = async (url, opts) => {
+    const target = String(url);
+    if (target.startsWith(base)) return originalFetch(url, opts);
+    if (target.endsWith("/autofills")) {
+      autofills.push(JSON.parse(opts.body));
+      return json({ job: { id: "a1", status: "in_progress" } });
+    }
+    if (target.includes("/autofills/")) return json({ job: { status: "success", result: { design: { id: "D1" } } } });
+    if (target.endsWith("/exports")) return json({ job: { id: "e1", status: "in_progress" } });
+    if (target.includes("/exports/")) return json({ job: { status: "success", urls: ["https://export.canva.example/c.pdf"] } });
+    if (target === "https://export.canva.example/c.pdf") return new Response("%PDF-fake", { status: 200 });
+    throw new Error("Unexpected request to " + target);
+  };
+  try {
+    return await fn(autofills);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test("a certificate preview works at any status, uses the track's own template, and saves nothing", async () => {
+  const { conferenceId, trackId, paperSubmissionId, posterSubmissionId } = await seedFullConference();
+  const headers = { Authorization: `Bearer ${certChairToken}` };
+  const preview = `/chair/dashboard/certificate-preview/${paperSubmissionId}`;
+  try {
+    await canva.saveConnection({ access_token: "AT", refresh_token: "RT", expires_in: 14400 }, adminEmail);
+    await pool.query("update submissions set submission_status = 'Submitted for Review', track_id = $2 where submission_id = $1", [paperSubmissionId, trackId]);
+    await pool.query("insert into certificate_templates values ($1, $2, 'TRACK_TEMPLATE')", [conferenceId, `area:${trackId}`]);
+
+    await withFakeCanva(async (autofills) => {
+      const res = await fetch(base + preview, { headers });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("content-type"), "application/pdf");
+      assert.match(res.headers.get("content-disposition"), /^inline/);
+      assert.equal(await res.text(), "%PDF-fake");
+      assert.equal(autofills[0].brand_template_id, "TRACK_TEMPLATE");
+      assert.equal(autofills[0].data["Paper Title"].text, "Oral Paper");
+
+      const download = await fetch(`${base}${preview}?download=1`, { headers });
+      assert.match(download.headers.get("content-disposition"), /^attachment/);
+      assert.equal(autofills.length, 1, "the download must reuse the preview, not create a second Canva design");
+
+      await fetch(`${base}/chair/dashboard/certificate-preview/${posterSubmissionId}`, { headers });
+      assert.equal(autofills[1].brand_template_id, process.env.BRAND_TEMPLATE_ID_POSTER, "without a template of its own, the default is used");
+    });
+    assert.equal((await pool.query("select 1 from certificates where conference_id = $1", [conferenceId])).rowCount, 0);
+  } finally {
+    await cleanupConference(conferenceId, trackId);
+  }
+});
+
+test("a volunteer's certificate can be previewed, and a failed one reports why and leaves nothing behind", async () => {
+  const { conferenceId, trackId } = await seedFullConference();
+  const headers = { Authorization: `Bearer ${certChairToken}` };
+  try {
+    await pool.query("insert into conference_volunteers (conference_id, name, email) values ($1,'Vimal Volunteer','cert-volunteer@example.com')", [conferenceId]);
+    const page = await (await fetch(`${base}/chair/dashboard/manage-certificates/${conferenceId}`, { headers })).text();
+    const path = page.match(/\/chair\/dashboard\/role-certificate\/[^/]+\/volunteer\/[0-9a-f]{32}/)[0];
+
+    const noTemplate = await fetch(path.startsWith("/") ? base + path + "/preview" : path, { headers });
+    assert.equal(noTemplate.status, 400);
+    assert.match(await noTemplate.text(), /No Canva template is set/);
+
+    await pool.query("insert into certificate_templates values ($1, 'volunteer', 'VOLUNTEER_TEMPLATE')", [conferenceId]);
+    const failed = await fetch(`${base}${path}/generate`, { method: "POST", redirect: "manual", headers });
+    assert.match(decodeURIComponent(failed.headers.get("location")), /could not be generated.*Canva is not connected/);
+    assert.equal((await pool.query("select 1 from role_certificates where conference_id = $1", [conferenceId])).rowCount, 0);
+
+    await canva.saveConnection({ access_token: "AT", refresh_token: "RT", expires_in: 14400 }, adminEmail);
+    await withFakeCanva(async (autofills) => {
+      assert.equal((await fetch(`${base}${path}/preview`, { headers })).status, 200);
+      assert.equal(autofills[0].brand_template_id, "VOLUNTEER_TEMPLATE");
+      assert.equal(autofills[0].data.Name.text, "Vimal Volunteer");
+    });
+
+    const outsider = jwt.sign({ typ: "chair", email: "cert-outsider-chair@example.com", name: "Outsider", user_id: 9, role: "chair" }, secret, { expiresIn: "5m" });
+    assert.equal((await fetch(`${base}${path}/preview`, { headers: { Authorization: `Bearer ${outsider}` } })).status, 404);
+  } finally {
+    await cleanupConference(conferenceId, trackId);
+  }
+});
+
+test("enable-pdf-download: people who already have a certificate do not use up the per-click limit", async () => {
+  const { conferenceId, trackId } = await seedFullConference();
+  try {
+    const done = Array.from({ length: 25 }, (_, i) => `cert-done-${i}@example.com`);
+    await pool.query("update conference_tracks set track_reviewers = $2 where track_id = $1", [trackId, done]);
+    await pool.query("insert into role_certificates (conference_id, role, email, context_id, status) select $1, 'reviewer', e, $2, 'GENERATED' from unnest($3::text[]) e", [conferenceId, trackId, done]);
+    const res = await fetch(base + `/chair/dashboard/enable-pdf-download/${conferenceId}`, { method: "POST", redirect: "manual", headers: { Authorization: `Bearer ${certChairToken}` } });
+    const message = decodeURIComponent(res.headers.get("location"));
+    assert.match(message, /4 failed/, "two papers, the session chair and the invited speaker must all still be reached");
+    assert.doesNotMatch(message, /per-request limit/);
   } finally {
     await cleanupConference(conferenceId, trackId);
   }

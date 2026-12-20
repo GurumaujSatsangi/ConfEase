@@ -132,6 +132,10 @@
                           </div>
                         </div>
                       </div>
+                      <div class="d-flex flex-wrap justify-content-center gap-1 mt-2">
+                        <a href="/chair/dashboard/poster/<%= row.submissionId %>" class="btn btn-sm btn-outline-primary"><i class="bi bi-download"></i> Download Poster</a>
+                        <a href="/online-poster/<%= row.submissionId %>" target="_blank" rel="noopener" class="btn btn-sm btn-outline-secondary">View Online Poster</a>
+                      </div>
                       <% if (row.canReset) { %>
                       <form method="POST" action="/chair/dashboard/reset-registration/<%= row.submissionId %>" class="reset-registration-form text-center mt-2" data-paper-id="<%= row.paperId %>">
                         <input type="hidden" name="remarks">

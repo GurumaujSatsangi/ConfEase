@@ -111,3 +111,73 @@ test("regenerating a submission that isn't certificate-eligible is rejected", as
   assert.equal(res.status, 302);
   assert.match(decodeURIComponent(res.headers.get("location") || ""), /not yet eligible/);
 });
+
+const post = (path, fields = {}, token = chairToken) => fetch(base + path, {
+  method: "POST",
+  redirect: "manual",
+  headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams(fields),
+});
+const location = (res) => decodeURIComponent(res.headers.get("location") || "");
+
+test("papers are split into one tab per track, and an accepted paper is listed before it is presented", async () => {
+  const group = (await pool.query("insert into conference_groups (conference_id, group_name) values ($1,'Computing') returning group_id", [conferenceId])).rows[0].group_id;
+  const area = (await pool.query("insert into conference_tracks (conference_id, track_name, group_id, track_reviewers, panelists) values ($1,'Vision',$2,$3,$4) returning track_id", [conferenceId, group, ["mc-reviewer@example.com"], ["mc-session-chair@example.com"]])).rows[0].track_id;
+  const accepted = (await pool.query(
+    "insert into submissions (conference_id, primary_author, title, paper_code, paper_number, submission_status, track_id) values ($1,'mc-author@example.com','Accepted Only','MC05',105,'Accepted for Oral Presentation',$2) returning submission_id",
+    [conferenceId, area]
+  )).rows[0].submission_id;
+  try {
+    const html = await (await get(`/chair/dashboard/manage-certificates/${conferenceId}?tab=reviewer`, chairToken)).text();
+    const tabLabels = [...html.matchAll(/data-bs-target="#cert-pane-\d+"[^>]*>\s*([^<]+?)\s*<span/g)].map((m) => m[1]);
+    assert.deepEqual(tabLabels, ["Computing", "No Track", "Reviewers", "Session Chairs", "Volunteers"]);
+    const panes = html.split(/id="cert-pane-\d+"/).slice(1);
+    assert.ok(panes[0].includes("0105") && !panes[0].includes("0101"), "each paper belongs to its own track's tab");
+    assert.ok(panes[0].includes(`/chair/dashboard/certificate-preview/${accepted}`), "the preview is offered at any status");
+    assert.ok(!panes[0].includes(`/chair/dashboard/regenerate-certificate/${accepted}`), "it cannot be generated before the presentation");
+    assert.ok(panes[1].includes(`/chair/dashboard/regenerate-certificate/${pendingSubmissionId}`), "a presented paper can be generated on its own");
+    assert.ok(panes[2].includes("mc-reviewer@example.com"));
+    assert.ok(panes[3].includes("mc-session-chair@example.com"));
+    assert.match(html, /nav-link active" id="cert-tab-2"/, "the tab named in the address is opened");
+  } finally {
+    await pool.query("delete from submissions where submission_id = $1", [accepted]);
+    await pool.query("delete from conference_tracks where track_id = $1", [area]);
+    await pool.query("delete from conference_groups where group_id = $1", [group]);
+  }
+});
+
+test("a template id is saved per tab, from an id or a Canva link, and can be removed", async () => {
+  const path = `/chair/dashboard/certificate-template/${conferenceId}`;
+  const saved = async () => (await pool.query("select template_key, brand_template_id from certificate_templates where conference_id = $1 order by template_key", [conferenceId])).rows;
+  await post(path, { template_key: "reviewer", brand_template_id: " EAGabc_123-x " });
+  await post(path, { template_key: "volunteer", brand_template_id: "https://www.canva.com/brand/brand-templates/EAGvolunteer1?foo=bar" });
+  assert.deepEqual(await saved(), [
+    { template_key: "reviewer", brand_template_id: "EAGabc_123-x" },
+    { template_key: "volunteer", brand_template_id: "EAGvolunteer1" },
+  ]);
+  assert.match(location(await post(path, { template_key: "reviewer", brand_template_id: "../../users/me" })), /not a valid/);
+  assert.match(location(await post(path, { template_key: "track:someone-else", brand_template_id: "EAGabc" })), /Unknown track/);
+  await post(path, { template_key: "reviewer", brand_template_id: "" });
+  assert.deepEqual(await saved(), [{ template_key: "volunteer", brand_template_id: "EAGvolunteer1" }]);
+});
+
+test("volunteers are added one per line, all or none, without repeats, and can be removed", async () => {
+  const path = `/chair/dashboard/volunteers/${conferenceId}`;
+  const rows = async () => (await pool.query("select volunteer_id, name, email from conference_volunteers where conference_id = $1 order by name", [conferenceId])).rows;
+  assert.match(location(await post(path, { volunteers: "Asha Verma, asha.v@example.com\nno email here" })), /No volunteers were added.*no email here/);
+  assert.equal((await rows()).length, 0);
+  assert.match(location(await post(path, { volunteers: "Asha Verma, asha.v@example.com\r\nDr. Ravi, PhD, Ravi.V@example.com\nAsha Again, ASHA.V@example.com" })), /2 volunteer\(s\) added. 1 already on the list/);
+  const added = await rows();
+  assert.deepEqual(added.map((r) => [r.name, r.email]), [["Asha Verma", "asha.v@example.com"], ["Dr. Ravi, PhD", "ravi.v@example.com"]]);
+  await post(`${path}/${added[0].volunteer_id}/delete`);
+  assert.equal((await rows()).length, 1);
+});
+
+test("another chair cannot change templates or volunteers, or preview a certificate", async () => {
+  const other = jwt.sign({ typ: "chair", email: "mc-other-chair@example.com", name: "Other", user_id: 3, role: "chair" }, secret, { expiresIn: "5m" });
+  for (const path of [`/chair/dashboard/certificate-template/${conferenceId}`, `/chair/dashboard/volunteers/${conferenceId}`]) {
+    assert.match(location(await post(path, { template_key: "reviewer", brand_template_id: "EAGintruder", volunteers: "X Y, x@example.com" }, other)), /not authorized/);
+  }
+  assert.equal((await get(`/chair/dashboard/certificate-preview/${generatedSubmissionId}`, other)).status, 403);
+  assert.equal((await pool.query("select 1 from certificate_templates where conference_id = $1 and brand_template_id = 'EAGintruder'", [conferenceId])).rowCount, 0);
+});

@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title><%= poster.title %> | DEI CMT</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="shortcut icon" href="/dei_logo.png" type="image/x-icon">
+  <% if (poster.driveVideoId) { %>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/video.js@8.23.4/dist/video-js.min.css" integrity="sha384-7EhvnnsmFfBQmzyff3uFsStsUKyx5Qvh0P5TjPdZheUpELX9ER5CkgYHp1sxF02A" crossorigin="anonymous">
+  <% } %>
+  <style>
+    .poster-page { max-width: 1000px; margin: 15px auto; }
+    .poster-author-photo { width: 110px; height: 110px; object-fit: cover; border-radius: 50%; }
+    .poster-author-photo.placeholder-photo { display: flex; align-items: center; justify-content: center; font-size: 3rem; background: #e9ecef; color: #6c757d; }
+    .poster-author-bio { text-align: left; overflow-wrap: anywhere; white-space: pre-line; }
+  </style>
+</head>
+<body>
+  <%- include('partials/header') %>
+
+  <main class="container poster-page">
+    <p class="text-muted mb-1"><%= poster.conferenceTitle %></p>
+    <h1 class="h3"><%= poster.title %></h1>
+    <p class="mb-2"><%= poster.authors.map((a) => a.name).join(', ') %></p>
+    <p>
+      <span class="badge text-bg-primary">Paper ID: <%= poster.paperId %></span>
+      <% if (poster.track) { %><span class="badge text-bg-secondary text-wrap"><%= poster.track %></span><% } %>
+    </p>
+
+    <section aria-label="Presentation video" class="mb-4">
+      <% if (poster.driveVideoId) { %>
+        <video id="posterVideo" class="video-js vjs-big-play-centered" controls preload="metadata" playsinline>
+          <source src="/online-poster/<%= poster.submissionId %>/video" type="video/mp4">
+        </video>
+        <p id="posterVideoError" class="alert alert-warning mt-2 d-none">The video could not be played here. <a href="<%= poster.videoLink %>" target="_blank" rel="noopener">Open it in Google Drive</a></p>
+      <% } else if (poster.videoLink) { %>
+        <a class="btn btn-primary" href="<%= poster.videoLink %>" target="_blank" rel="noopener"><i class="bi bi-play-circle"></i> Watch the presentation</a>
+      <% } else { %>
+        <p class="text-muted">The presentation video is not available.</p>
+      <% } %>
+    </section>
+
+    <h2 class="h5">Authors</h2>
+    <div class="row row-cols-1 row-cols-md-2 g-3 mb-4">
+      <% poster.authors.forEach(function (author) { %>
+        <div class="col">
+          <div class="card h-100">
+            <div class="card-body text-center">
+              <% if (author.photoUrl) { %>
+                <img src="<%= author.photoUrl %>" alt="Photograph of <%= author.name %>" class="poster-author-photo d-block mx-auto mb-2" loading="lazy">
+              <% } else { %>
+                <div class="poster-author-photo placeholder-photo mx-auto mb-2" aria-hidden="true"><i class="bi bi-person-fill"></i></div>
+              <% } %>
+              <h3 class="h6 mb-1"><%= author.name %></h3>
+              <p class="small text-muted mb-2"><%= author.role %><%= author.presenting ? ' · Presenting Author' : '' %></p>
+              <% if (author.bio) { %><p class="poster-author-bio small mb-0"><%= author.bio %></p><% } %>
+            </div>
+          </div>
+        </div>
+      <% }) %>
+    </div>
+  </main>
+
+  <%- include('partials/footer') %>
+
+  <% if (poster.driveVideoId) { %>
+  <script src="https://cdn.jsdelivr.net/npm/video.js@8.23.4/dist/video.min.js" integrity="sha384-GK0UA/tBku6A4JblKlmFXkAtBuKfr8BbYGvrdgqmSkNbVQ1M7VfSRCZO75VUS/O6" crossorigin="anonymous"></script>
+  <script>
+    videojs('posterVideo', { fluid: true, aspectRatio: '16:9', playbackRates: [1, 1.25, 1.5, 2] }).on('error', function () {
+      document.getElementById('posterVideoError').classList.remove('d-none');
+    });
+  </script>
+  <% } %>
+</body>
+</html>
