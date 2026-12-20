@@ -55,11 +55,11 @@ before(async () => {
   notEligibleSubmissionId = await makeSub("MC04", 104, "Submitted for Review");
 
   await pool.query(
-    "insert into certificates (conference_id, submission_id, status, file_url) values ($1,$2,'GENERATED','https://example.com/cert.pdf')",
+    "insert into certificates (conference_id, submission_id, author_email, status, file_url) values ($1,$2,'manage-cert-test-author@example.com','GENERATED','https://example.com/cert.pdf')",
     [conferenceId, generatedSubmissionId]
   );
   await pool.query(
-    "insert into certificates (conference_id, submission_id, status, error_message) values ($1,$2,'FAILED',$3)",
+    "insert into certificates (conference_id, submission_id, author_email, status, error_message) values ($1,$2,'manage-cert-test-author@example.com','FAILED',$3)",
     [conferenceId, failedSubmissionId, "Canva is not connected yet. An Admin needs to connect it from the Admin page before certificates can be generated."]
   );
   // pendingSubmissionId deliberately gets no certificates row at all.
@@ -178,6 +178,6 @@ test("another chair cannot change templates or volunteers, or preview a certific
   for (const path of [`/chair/dashboard/certificate-template/${conferenceId}`, `/chair/dashboard/volunteers/${conferenceId}`]) {
     assert.match(location(await post(path, { template_key: "reviewer", brand_template_id: "EAGintruder", volunteers: "X Y, x@example.com" }, other)), /not authorized/);
   }
-  assert.equal((await get(`/chair/dashboard/certificate-preview/${generatedSubmissionId}`, other)).status, 403);
+  assert.equal((await get(`/chair/dashboard/certificate-preview/${generatedSubmissionId}/${"0".repeat(32)}`, other)).status, 403);
   assert.equal((await pool.query("select 1 from certificate_templates where conference_id = $1 and brand_template_id = 'EAGintruder'", [conferenceId])).rowCount, 0);
 });

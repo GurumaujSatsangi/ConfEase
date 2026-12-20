@@ -602,12 +602,15 @@ async function withFakeCanva(fn) {
 test("a certificate preview works at any status, uses the track's own template, and saves nothing", async () => {
   const { conferenceId, trackId, paperSubmissionId, posterSubmissionId } = await seedFullConference();
   const headers = { Authorization: `Bearer ${certChairToken}` };
-  const preview = `/chair/dashboard/certificate-preview/${paperSubmissionId}`;
+  const previewPaths = (html, id) => [...html.matchAll(new RegExp(`/chair/dashboard/certificate-preview/${id}/[0-9a-f]{32}`, "g"))].map((m) => m[0]);
   try {
     await canva.saveConnection({ access_token: "AT", refresh_token: "RT", expires_in: 14400 }, adminEmail);
-    await pool.query("update submissions set submission_status = 'Submitted for Review', track_id = $2 where submission_id = $1", [paperSubmissionId, trackId]);
+    await pool.query("update submissions set submission_status = 'Accepted for Oral Presentation', track_id = $2, co_authors = $3 where submission_id = $1", [paperSubmissionId, trackId, ["cert-co-author@example.com"]]);
+    await pool.query("insert into registration_co_authors (submission_id, email, name, bio, photo_url) values ($1, 'cert-co-author@example.com', 'Chandra Coauthor', 'Bio', 'https://example.com/p.jpg')", [paperSubmissionId]);
     await pool.query("insert into certificate_templates values ($1, $2, 'TRACK_TEMPLATE')", [conferenceId, `area:${trackId}`]);
 
+    const page = await (await fetch(`${base}/chair/dashboard/manage-certificates/${conferenceId}`, { headers })).text();
+    const [preview, coAuthorPreview] = previewPaths(page, paperSubmissionId);
     await withFakeCanva(async (autofills) => {
       const res = await fetch(base + preview, { headers });
       assert.equal(res.status, 200);
@@ -616,13 +619,17 @@ test("a certificate preview works at any status, uses the track's own template, 
       assert.equal(await res.text(), "%PDF-fake");
       assert.equal(autofills[0].brand_template_id, "TRACK_TEMPLATE");
       assert.equal(autofills[0].data["Paper Title"].text, "Oral Paper");
+      assert.equal(autofills[0].data.Name.text, "cert-author-paper@example.com", "only this author is named");
 
       const download = await fetch(`${base}${preview}?download=1`, { headers });
       assert.match(download.headers.get("content-disposition"), /^attachment/);
       assert.equal(autofills.length, 1, "the download must reuse the preview, not create a second Canva design");
 
-      await fetch(`${base}/chair/dashboard/certificate-preview/${posterSubmissionId}`, { headers });
-      assert.equal(autofills[1].brand_template_id, process.env.BRAND_TEMPLATE_ID_POSTER, "without a template of its own, the default is used");
+      await fetch(base + coAuthorPreview, { headers });
+      assert.equal(autofills[1].data.Name.text, "Chandra Coauthor", "a co-author has a certificate of their own, with the name given at registration");
+
+      await fetch(base + previewPaths(page, posterSubmissionId)[0], { headers });
+      assert.equal(autofills[2].brand_template_id, process.env.BRAND_TEMPLATE_ID_POSTER, "without a template of its own, the default is used");
     });
     assert.equal((await pool.query("select 1 from certificates where conference_id = $1", [conferenceId])).rowCount, 0);
   } finally {
@@ -672,6 +679,48 @@ test("enable-pdf-download: people who already have a certificate do not use up t
     assert.match(message, /4 failed/, "two papers, the session chair and the invited speaker must all still be reached");
     assert.doesNotMatch(message, /per-request limit/);
   } finally {
+    await cleanupConference(conferenceId, trackId);
+  }
+});
+
+test("enable-pdf-download: every author gets their own row, at most 20 a click, untried ones first", async () => {
+  const { conferenceId, trackId, posterSubmissionId, paperSubmissionId } = await seedFullConference();
+  const headers = { Authorization: `Bearer ${certChairToken}` };
+  const click = async () => decodeURIComponent((await fetch(`${base}/chair/dashboard/enable-pdf-download/${conferenceId}`, { method: "POST", redirect: "manual", headers })).headers.get("location"));
+  const rows = async (id) => (await pool.query("select author_email from certificates where submission_id = $1", [id])).rowCount;
+  try {
+    await pool.query("update submissions set co_authors = $2 where submission_id = $1", [posterSubmissionId, Array.from({ length: 21 }, (_, i) => `cert-co-${i}@example.com`)]);
+    // Canva is not connected, so every attempt fails and stays to be retried.
+    assert.match(await click(), /per-request limit/);
+    assert.equal(await rows(posterSubmissionId), 20);
+    assert.equal(await rows(paperSubmissionId), 0);
+    await click();
+    assert.equal(await rows(posterSubmissionId), 22, "the ones not tried yet come before the ones that failed");
+    assert.equal(await rows(paperSubmissionId), 1);
+  } finally {
+    await cleanupConference(conferenceId, trackId);
+  }
+});
+
+test("a batch stops as soon as Canva reports its usage limit, without waiting a day for it", async () => {
+  const { conferenceId, trackId, posterSubmissionId } = await seedFullConference();
+  const originalFetch = globalThis.fetch;
+  let canvaCalls = 0;
+  try {
+    await pool.query("update submissions set co_authors = $2 where submission_id = $1", [posterSubmissionId, ["cert-co-1@example.com", "cert-co-2@example.com"]]);
+    await canva.saveConnection({ access_token: "AT", refresh_token: "RT", expires_in: 14400 }, adminEmail);
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).startsWith(base)) return originalFetch(url, opts);
+      canvaCalls++;
+      return new Response(JSON.stringify({ code: "too_many_requests" }), { status: 429, headers: { "retry-after": "80000" } });
+    };
+    const res = await fetch(`${base}/chair/dashboard/enable-pdf-download/${conferenceId}`, { method: "POST", redirect: "manual", headers: { Authorization: `Bearer ${certChairToken}` } });
+    assert.match(decodeURIComponent(res.headers.get("location")), /usage limit was reached, so this batch stopped early/);
+    assert.equal(canvaCalls, 1, "nobody after the refused one is attempted");
+    const saved = await pool.query("select status, error_message from certificates where conference_id = $1", [conferenceId]);
+    assert.deepEqual(saved.rows, [{ status: "FAILED", error_message: "Canva's usage limit was reached. Try again later." }]);
+  } finally {
+    globalThis.fetch = originalFetch;
     await cleanupConference(conferenceId, trackId);
   }
 });

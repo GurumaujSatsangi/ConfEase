@@ -99,6 +99,19 @@ test("download-certificate redirects straight to the permanently-stored file onc
   assert.equal(res.headers.get("location"), storedUrl, "must redirect straight to the stored Cloudinary URL, not generate anything itself");
 });
 
+test("each author downloads their own certificate, not a co-author's", async () => {
+  const sub = (await pool.query(
+    "insert into submissions (conference_id, primary_author, co_authors, title, paper_code, submission_status) values ($1,$2,$3,'Two Authors','CPG','Poster Scored') returning submission_id",
+    [conferenceId, authorEmail, [strangerEmail]]
+  )).rows[0].submission_id;
+  await pool.query("insert into certificates (conference_id, submission_id, author_email, status, file_url) values ($1,$2,$3,'GENERATED','https://example.com/primary.pdf')", [conferenceId, sub, authorEmail]);
+  const path = `/submission/download-certificate/${sub}`;
+  assert.equal((await get(path, authorToken)).headers.get("location"), "https://example.com/primary.pdf");
+  assert.match(decodeURIComponent((await get(path, strangerToken)).headers.get("location")), /not been generated/);
+  await pool.query("insert into certificates (conference_id, submission_id, author_email, status, file_url) values ($1,$2,$3,'GENERATED','https://example.com/co.pdf')", [conferenceId, sub, strangerEmail]);
+  assert.equal((await get(path, strangerToken)).headers.get("location"), "https://example.com/co.pdf");
+});
+
 test("download-certificate redirects (no file) when no certificates row exists yet", async () => {
   const pending = await pool.query(
     "insert into submissions (conference_id, primary_author, title, paper_code, submission_status) values ($1,$2,'No Cert Yet','CPE','Poster Scored') returning submission_id",

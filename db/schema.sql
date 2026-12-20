@@ -135,7 +135,8 @@ CREATE TABLE public.certificates (
     status text,
     file_url text,
     reserved_at timestamp with time zone,
-    error_message text
+    error_message text,
+    author_email text DEFAULT ''::text NOT NULL
 );
 
 
@@ -848,7 +849,7 @@ ALTER TABLE ONLY public.canva_connection
 --
 
 ALTER TABLE ONLY public.certificates
-    ADD CONSTRAINT certificates_pkey PRIMARY KEY (submission_id);
+    ADD CONSTRAINT certificates_pkey PRIMARY KEY (submission_id, author_email);
 
 
 --

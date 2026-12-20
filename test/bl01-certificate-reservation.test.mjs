@@ -36,16 +36,16 @@ const reserveRoleCertificate = (conferenceId, role, email, contextId) =>
     [conferenceId, role, email, contextId]
   );
 
-const reserveAuthorCertificate = (conferenceId, submissionId) =>
+const reserveAuthorCertificate = (conferenceId, submissionId, authorEmail) =>
   pool.query(
-    `insert into certificates (conference_id, submission_id, status, reserved_at)
-     values ($1, $2, 'GENERATING', now())
-     on conflict (submission_id) do update
+    `insert into certificates (conference_id, submission_id, author_email, status, reserved_at)
+     values ($1, $2, $3, 'GENERATING', now())
+     on conflict (submission_id, author_email) do update
        set status = 'GENERATING', reserved_at = now()
        where certificates.status is distinct from 'GENERATED'
          and (certificates.reserved_at is null or certificates.reserved_at < now() - interval '5 minutes')
      returning *`,
-    [conferenceId, submissionId]
+    [conferenceId, submissionId, authorEmail]
   );
 
 let conferenceId;
@@ -144,8 +144,8 @@ test("author-certificate reservation (certificates table) follows the same race-
   submissionId = sub.rows[0].submission_id;
 
   const [a, b] = await Promise.all([
-    reserveAuthorCertificate(conferenceId, submissionId),
-    reserveAuthorCertificate(conferenceId, submissionId),
+    reserveAuthorCertificate(conferenceId, submissionId, "bl01-test-author@example.com"),
+    reserveAuthorCertificate(conferenceId, submissionId, "bl01-test-author@example.com"),
   ]);
 
   const winners = [a, b].filter((r) => r.rows.length > 0);
@@ -153,4 +153,7 @@ test("author-certificate reservation (certificates table) follows the same race-
 
   const rows = await pool.query("select count(*)::int as n from certificates where submission_id = $1", [submissionId]);
   assert.equal(rows.rows[0].n, 1);
+
+  const coAuthor = await reserveAuthorCertificate(conferenceId, submissionId, "bl01-co-author@example.com");
+  assert.equal(coAuthor.rows.length, 1, "another author of the same paper has a certificate of their own to reserve");
 });

@@ -62,6 +62,8 @@ test("conference page shows Download Certificate only when a GENERATED certifica
 
   await pool.query("insert into certificates (conference_id, submission_id, status) values ($1,$2,'GENERATED')", [conferenceId, generated.rows[0].submission_id]);
   await pool.query("insert into certificates (conference_id, submission_id, status) values ($1,$2,'PENDING')", [conferenceId, pending.rows[0].submission_id]);
+  // A co-author's certificate says nothing about this author's own.
+  await pool.query("insert into certificates (conference_id, submission_id, author_email, status) values ($1,$2,'cert-test-co-author@example.com','GENERATED')", [conferenceId, pending.rows[0].submission_id]);
   // noRowAtAll intentionally has no certificates row at all.
 
   const html = await (await get(`/conference/${conferenceId}`)).text();

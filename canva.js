@@ -15,7 +15,7 @@
 
 import crypto from "crypto";
 import pool from "./config/db.js";
-import { retryWithBackoff } from "./retry.js";
+import { retryWithBackoff, sleep } from "./retry.js";
 
 const CANVA_API_BASE = "https://api.canva.com/rest/v1";
 const CANVA_AUTHORIZE_URL = "https://www.canva.com/api/oauth/authorize";
@@ -183,6 +183,21 @@ function parseRetryAfterMs(headerValue) {
 // single slow response fail the whole batch outright instead of just
 // this one attempt.
 const CANVA_API_REQUEST_TIMEOUT_MS = 20_000;
+const CANVA_MAX_RETRY_AFTER_MS = 120_000;
+
+// Canva allows 20 exports a minute, 75 per 5 minutes and 500 per 24 hours for
+// the connected account. Starting exports at least this far apart keeps every
+// caller together (batches, single certificates, previews) within the first
+// two; the daily one can only be reported when it is reached.
+const CANVA_EXPORT_SPACING_MS = process.env.SKIP_AUTOLISTEN === "1" ? 0 : 4_200;
+let nextExportAt = 0;
+async function waitForExportSlot() {
+  const startAt = Math.max(Date.now(), nextExportAt);
+  nextExportAt = startAt + CANVA_EXPORT_SPACING_MS;
+  await sleep(startAt - Date.now());
+}
+
+export const isRateLimitError = (err) => err?.status === 429;
 async function canvaApiRequest(path, { method = "GET", body } = {}) {
   return retryWithBackoff(
     async () => {
@@ -218,7 +233,9 @@ async function canvaApiRequest(path, { method = "GET", body } = {}) {
     {
       retries: 6,
       baseDelayMs: 1000,
-      isRetryable: (err) => err.isTimeout || err.status === 429 || (err.status >= 500 && err.status < 600),
+      // A long Retry-After means a daily quota is used up, so waiting it out
+      // here would only leave the request hanging.
+      isRetryable: (err) => err.isTimeout || (err.status === 429 && (err.retryAfterMs ?? 0) <= CANVA_MAX_RETRY_AFTER_MS) || (err.status >= 500 && err.status < 600),
       getDelayMs: (err, attempt, baseDelayMs) => err.retryAfterMs ?? Math.min(baseDelayMs * 2 ** (attempt - 1), 60_000),
       onRetry: (err, attempt) => console.warn(`Canva API retry ${attempt}/6 for ${method} ${path} after ${err.isTimeout ? "timeout" : `HTTP ${err.status}`}`),
     }
@@ -266,6 +283,7 @@ export async function generateCertificatePdfUrl(brandTemplateId, textFields) {
   const autofillJob = await pollJob(() => canvaApiRequest(`/autofills/${createData.job.id}`));
   const designId = autofillJob.result.design.id;
 
+  await waitForExportSlot();
   const exportCreateData = await canvaApiRequest("/exports", {
     method: "POST",
     body: { design_id: designId, format: { type: "pdf" } },

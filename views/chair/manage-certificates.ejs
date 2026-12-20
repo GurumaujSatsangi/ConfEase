@@ -21,7 +21,7 @@
         <form method="POST" action="/chair/dashboard/enable-pdf-download/<%= conference.conference_id %>" class="d-inline">
           <button type="submit" class="btn btn-secondary btn-uniform">Enable PDF Download</button>
         </form>
-        <p class="small text-muted mt-2">Generates and emails every certificate that is still missing in this conference, in all the tabs below and for invited speakers. To generate just one, use the button in its row.</p>
+        <p class="small text-muted mt-2">Each click generates and emails the next 20 certificates that are still missing in this conference: authors first, then reviewers, session chairs, volunteers and invited speakers. A batch can take a few minutes. Click again for the next one; nobody gets the same certificate twice. Canva allows about 500 certificates in 24 hours, previews included. To generate just one, use the button in its row.</p>
 
         <ul class="nav nav-tabs mt-3" role="tablist">
           <% tabs.forEach(function(tab, i) { %>
@@ -55,6 +55,7 @@
 
               <% if (tab.papers) { %>
                 <% if (tab.papers.length > 0) { %>
+                  <p class="small mb-2"><b><%= tab.progress.generated %> of <%= tab.progress.total %></b> author certificates generated. <%= tab.progress.ready %> can be generated now.</p>
                   <div class="table-responsive">
                   <table class="table align-middle">
                     <thead>
@@ -62,6 +63,7 @@
                         <th>Paper ID</th>
                         <th>Title</th>
                         <th>Submission Status</th>
+                        <th>Author</th>
                         <th>Certificate Status</th>
                         <th class="text-center">Preview</th>
                         <th>Action</th>
@@ -69,26 +71,46 @@
                     </thead>
                     <tbody>
                     <% tab.papers.forEach(function(paper) { %>
+                      <% paper.authors.forEach(function(author, position) { %>
                       <tr>
-                        <td><%= paper.paperId %></td>
-                        <td><%= paper.title %><% if (paper.subjectArea) { %><div class="small text-muted"><%= paper.subjectArea %></div><% } %></td>
-                        <td><%= paper.submissionStatus %></td>
-                        <td><%= paper.statusLabel %></td>
+                        <% if (position === 0) { %>
+                          <td rowspan="<%= paper.authors.length %>"><%= paper.paperId %></td>
+                          <td rowspan="<%= paper.authors.length %>">
+                            <%= paper.title %><% if (paper.subjectArea) { %><div class="small text-muted"><%= paper.subjectArea %></div><% } %>
+                            <% if (paper.pendingCount > 1) { %>
+                              <form method="POST" action="/chair/dashboard/regenerate-certificate/<%= paper.submissionId %>" class="mt-2">
+                                <button type="submit" class="btn btn-sm btn-outline-success">Generate All <%= paper.pendingCount %> for This Paper</button>
+                              </form>
+                            <% } %>
+                          </td>
+                          <td rowspan="<%= paper.authors.length %>"><%= paper.submissionStatus %></td>
+                        <% } %>
+                        <td>
+                          <%= author.name || author.email %>
+                          <% if (author.name) { %>
+                            <div class="small text-muted"><%= author.email %></div>
+                          <% } else if (author.status !== 'GENERATED') { %>
+                            <div class="small text-danger">Name not known. The email address will be printed on the certificate.</div>
+                          <% } %>
+                        </td>
+                        <td><%= author.statusLabel %></td>
                         <td class="text-center">
-                          <button type="button" class="btn btn-sm btn-outline-primary certificate-preview" data-url="/chair/dashboard/certificate-preview/<%= paper.submissionId %>" data-title="Paper <%= paper.paperId %>" aria-label="Preview the certificate of paper <%= paper.paperId %>" title="Preview">
+                          <button type="button" class="btn btn-sm btn-outline-primary certificate-preview" data-url="/chair/dashboard/certificate-preview/<%= paper.submissionId %>/<%= author.key %>" data-title="Paper <%= paper.paperId %>, <%= author.name || author.email %>" aria-label="Preview the certificate of <%= author.name || author.email %> for paper <%= paper.paperId %>" title="Preview">
                             <i class="bi bi-file-earmark-arrow-down"></i>
                           </button>
                         </td>
                         <td>
-                          <% if (paper.canGenerate) { %>
+                          <% if (author.canGenerate) { %>
                             <form method="POST" action="/chair/dashboard/regenerate-certificate/<%= paper.submissionId %>" class="d-inline">
-                              <button type="submit" class="btn btn-sm <%= paper.failed ? 'btn-warning' : 'btn-success' %>"><%= paper.failed ? 'Regenerate Certificate' : 'Generate Certificate' %></button>
+                              <input type="hidden" name="author" value="<%= author.key %>">
+                              <button type="submit" class="btn btn-sm <%= author.status === 'FAILED' ? 'btn-warning' : 'btn-success' %>"><%= author.status === 'FAILED' ? 'Regenerate Certificate' : 'Generate Certificate' %></button>
                             </form>
-                          <% } else if (!paper.generated) { %>
+                          <% } else if (!paper.presented && author.status !== 'GENERATED') { %>
                             <span class="small text-muted">Available after the presentation</span>
                           <% } %>
                         </td>
                       </tr>
+                      <% }) %>
                     <% }) %>
                     </tbody>
                   </table>
