@@ -150,6 +150,16 @@ test("full registration flow: form renders, submits, saves, and then disables it
   assert.ok(confHtml.includes(row.ppt_link), "the PPT link should also be shown");
 });
 
+test("the requirements pop-up opens with the form, but not over an error message", async () => {
+  const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Poster Presentation");
+  const image = "/registration-requirements.webp";
+  assert.ok((await (await get(`/submission/register/${submissionId}`)).text()).includes(image));
+  assert.ok(!(await (await get(`/submission/register/${submissionId}?message=Please+fix`)).text()).includes(image));
+  const res = await get(image);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "image/webp");
+});
+
 test("imported answers prefill the form without registering the paper", async () => {
   const { submissionId } = await createConferenceWithSubmission("Submitted Final Camera Ready Paper for Poster Presentation");
   const formHtml = async () => (await (await get(`/submission/register/${submissionId}`)).text());

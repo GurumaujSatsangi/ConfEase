@@ -117,6 +117,37 @@
 
     <%- include('partials/footer') %>
     <script src="/script.js"></script>
+    <% if (!message) { /* a message opens its own pop-up, which must stay visible */ %>
+    <script>
+      (function () {
+        let remaining = 20;
+
+        Swal.fire({
+          title: 'Important Instructions',
+          html:
+            '<div style="overflow-x: auto;">' +
+              '<img src="/registration-requirements.webp" style="width: 100%; min-width: 560px;" alt="Submission and registration requirements. A 2-minute video explaining the work, and the photographs and short bios of all authors, are required for every oral and poster presentation, online or offline. The final PowerPoint presentation is required for oral presentations (online and offline) and online posters, but not for offline posters. Please ensure that all the co-authors are added to the CMT portal before registration.">' +
+            '</div>',
+          width: 'min(1000px, 96vw)',
+          confirmButtonText: `Close (${remaining})`,
+          allowOutsideClick: false,
+          allowEscapeKey: false,
+          didOpen: () => {
+            const btn = Swal.getConfirmButton();
+            btn.disabled = true;
+            const timer = setInterval(() => {
+              remaining -= 1;
+              btn.textContent = remaining > 0 ? `Close (${remaining})` : 'Close';
+              if (remaining <= 0) {
+                btn.disabled = false;
+                clearInterval(timer);
+              }
+            }, 1000);
+          },
+        });
+      })();
+    </script>
+    <% } %>
     <script>
       (function () {
         const form = document.getElementById('registrationForm');
