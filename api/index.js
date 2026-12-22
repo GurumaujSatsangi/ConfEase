@@ -3782,6 +3782,24 @@ app.get("/conference/:id",checkAuth,async(req,res)=>{
     boothResult.rows.forEach((b) => { boothBySubmission[b.submission_id] = b.booth; });
   }
 
+  // Paper-wise oral slot imported by the chair ("My Presentation Slot").
+  // The mode falls back to the author's registered mode when the CSV gave none.
+  const slotBySubmission = {};
+  if (submissions.length > 0) {
+    const slotResult = await pool.query(
+      "select ps.*, r.mode_of_presentation from presentation_slots ps left join registration r on r.submission_id = ps.submission_id where ps.submission_id = ANY($1)",
+      [submissions.map((s) => s.submission_id)]
+    );
+    slotResult.rows.forEach((p) => {
+      slotBySubmission[p.submission_id] = {
+        date: formatScheduleDate(p.slot_date),
+        start: formatScheduleTime(p.start_time),
+        end: formatScheduleTime(p.end_time),
+        mode: p.mode || p.mode_of_presentation || null,
+      };
+    });
+  }
+
   // "Track Name: Subject Area Name" for the My Submissions modal - same
   // label format as the submission-form dropdown (GET
   // /submission/primary-author/:id), built from the conference_tracks
@@ -3812,6 +3830,7 @@ app.get("/conference/:id",checkAuth,async(req,res)=>{
       certificateGenerated: generatedCertificateSubmissionIds.has(s.submission_id),
       posterInstructions: s.submission_status === "Submitted Final Camera Ready Paper for Poster Presentation" ? (posterSchedule?.instructions || null) : null,
       posterBoothNumber: boothBySubmission[s.submission_id] ?? null,
+      presentationSlot: ORAL_SLOT_STATUSES.includes(s.submission_status) ? (slotBySubmission[s.submission_id] || null) : null,
       subjectAreaLabel: trackLabelById[s.track_id] || null,
       plagiarismReportUrl: getSignedPlagiarismReportUrl(s),
     };
@@ -4330,10 +4349,31 @@ async function loadOralSessionsDashboardData(conferenceId) {
 
   const data = await buildLeaderboardAndFcrpByTrack(tracks, leaderboardSubs, fcrpResult.rows);
 
+  // Imported paper-wise slots, listed under each subject area.
+  const slotRows = (await pool.query(
+    `select s.track_id, s.paper_number, s.title, ps.slot_date, ps.start_time, ps.end_time, ps.mode
+       from presentation_slots ps join submissions s on s.submission_id = ps.submission_id
+      where s.conference_id = $1
+      order by ps.slot_date, ps.start_time, s.paper_number`,
+    [conferenceId]
+  )).rows;
+  const slotsByTrack = {};
+  for (const r of slotRows) {
+    (slotsByTrack[r.track_id] ||= []).push({
+      paperId: formatPaperId(r.paper_number),
+      title: r.title,
+      date: formatDate(r.slot_date),
+      start: String(r.start_time).slice(0, 5),
+      end: String(r.end_time).slice(0, 5),
+      mode: r.mode,
+    });
+  }
+
   const tracksWithData = tracks.map((track) => ({
     ...track,
     leaderboard: data.leaderboardByTrack[track.track_id] || [],
     finalCameraReadyPapers: data.fcrpByTrack[track.track_id] || [],
+    presentationSlots: slotsByTrack[track.track_id] || [],
   }));
 
   // Group subject areas by their Track for the page's Track-accordion-
@@ -4582,6 +4622,214 @@ app.get(
     }
   }
 );
+
+// ---------- paper-wise oral presentation slots (CSV import per Track) ----------
+const ORAL_SLOT_STATUSES = [
+  "Accepted for Oral Presentation",
+  "Submitted Final Camera Ready Paper for Oral Presentation",
+  "Presentation Completed",
+];
+const SLOT_HEADER_ALIASES = {
+  "paper id": "paperId", "paperid": "paperId", "paper": "paperId",
+  "date": "date", "slot date": "date", "presentation date": "date",
+  "start time": "start", "start": "start", "from": "start",
+  "end time": "end", "end": "end", "to": "end",
+  "mode": "mode", "mode of presentation": "mode",
+};
+
+// Small RFC 4180 reader: quoted fields, "" escapes, CRLF. Kept local rather
+// than ExcelJS's CSV reader, which turns "10:30" or "05-01-2027" into Dates.
+function parseCsvText(text) {
+  const rows = [];
+  let row = [], field = "", quoted = false;
+  text = String(text).replace(/^\uFEFF/, "");
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') { field += '"'; i++; }
+      else if (c === '"') quoted = false;
+      else field += c;
+    } else if (c === '"') quoted = true;
+    else if (c === ",") { row.push(field); field = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row.push(field); rows.push(row); row = []; field = "";
+    } else field += c;
+  }
+  if (field !== "" || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((v) => v.trim() !== ""));
+}
+
+// "2027-01-05", "05-01-2027", "05/01/2027" or "05.01.2027" -> "2027-01-05".
+function parseSlotDate(value) {
+  const v = String(value || "").trim();
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(v);
+  let y, mo, d;
+  if (m) [, y, mo, d] = m;
+  else if ((m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(v))) [, d, mo, y] = m;
+  else return null;
+  const date = new Date(Date.UTC(+y, +mo - 1, +d));
+  if (date.getUTCFullYear() !== +y || date.getUTCMonth() !== +mo - 1 || date.getUTCDate() !== +d) return null;
+  return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+// "14:30", "14:30:00", "2:30 PM", "2:30:00 pm" -> "14:30".
+function parseSlotTime(value) {
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap]\.?m\.?)?$/i.exec(String(value || "").trim());
+  if (!m) return null;
+  let h = +m[1];
+  const min = +m[2];
+  const suffix = m[4] ? m[4].toLowerCase().replace(/\./g, "") : null;
+  if (min > 59) return null;
+  if (suffix) {
+    if (h < 1 || h > 12) return null;
+    h = (h % 12) + (suffix === "pm" ? 12 : 0);
+  } else if (h > 23) return null;
+  return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+}
+
+// The oral papers of one Track (group_id, or "none" for subject areas with no
+// Track), keyed by paper number, with their subject area's session date.
+async function loadTrackOralPapers(conferenceId, groupKey) {
+  const result = await pool.query(
+    `select s.submission_id, s.paper_number, s.title, s.submission_status, t.track_name, t.presentation_date,
+            ps.slot_date, ps.start_time, ps.end_time, ps.mode
+       from submissions s
+       join conference_tracks t on t.track_id = s.track_id
+       left join presentation_slots ps on ps.submission_id = s.submission_id
+      where s.conference_id = $1 and s.submission_status = any($2)
+        and (case when $3 = 'none' then t.group_id is null else t.group_id::text = $3 end)
+      order by s.paper_number`,
+    [conferenceId, ORAL_SLOT_STATUSES, String(groupKey)]
+  );
+  return result.rows;
+}
+
+const csvCell = (v) => /[",\r\n]/.test(String(v ?? "")) ? `"${String(v).replace(/"/g, '""')}"` : String(v ?? "");
+
+// A ready-to-fill CSV of the Track's oral papers (existing slots included).
+app.get("/chair/dashboard/presentation-slots/:id/template", checkChairAuth, async (req, res) => {
+  if (!(await chairOwnsConference(req.user.email, req.params.id))) {
+    return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+  }
+  try {
+    const papers = await loadTrackOralPapers(req.params.id, req.query.group || "none");
+    const lines = [["Paper ID", "Paper Title", "Subject Area", "Date", "Start Time", "End Time", "Mode"]];
+    for (const p of papers) {
+      lines.push([
+        formatPaperId(p.paper_number), p.title, p.track_name,
+        p.slot_date || p.presentation_date || "",
+        p.start_time ? String(p.start_time).slice(0, 5) : "",
+        p.end_time ? String(p.end_time).slice(0, 5) : "",
+        p.mode || "",
+      ]);
+    }
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="paper-wise-schedule.csv"');
+    return res.send("\uFEFF" + lines.map((l) => l.map(csvCell).join(",")).join("\r\n") + "\r\n");
+  } catch (err) {
+    console.error("Error building presentation slot template:", err);
+    return res.redirect(`/chair/dashboard/manage-sessions/${req.params.id}?message=` + encodeURIComponent("Error downloading the template."));
+  }
+});
+
+// Imports a Track's paper-wise slots. Every row is checked first; if any row
+// is wrong nothing is saved. Re-importing a paper replaces its slot.
+app.post("/chair/dashboard/presentation-slots/:id/import", checkChairAuth, (req, res) => {
+  uploadReviewImport.single("file")(req, res, async (err) => {
+    const conferenceId = req.params.id;
+    const pageUrl = `/chair/dashboard/manage-sessions/${conferenceId}`;
+    const back = (message) => res.redirect(`${pageUrl}?message=` + encodeURIComponent(message));
+    try {
+      if (!(await chairOwnsConference(req.user.email, conferenceId))) {
+        return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+      }
+      if (err instanceof multer.MulterError) {
+        return back(err.code === "LIMIT_FILE_SIZE" ? "Error: File size exceeds 4MB limit." : "Error: Please upload a .csv file.");
+      }
+      if (err) throw err;
+      if (csrfRejectUnlessSkipped(req, res, pageUrl)) return;
+      if (!req.file || !/\.csv$/i.test(req.file.originalname || "")) return back("Error: Please upload a .csv file.");
+
+      const groupKey = String(req.body.group_id || "none");
+      if (groupKey !== "none") {
+        const owned = await pool.query("select 1 from conference_groups where group_id::text = $1 and conference_id = $2", [groupKey, conferenceId]);
+        if (!owned.rows[0]) return back("Invalid Track selected.");
+      }
+
+      const table = parseCsvText(req.file.buffer.toString("utf8"));
+      if (table.length < 2) return back("The file has no data rows.");
+      const columns = {};
+      table[0].forEach((h, i) => {
+        const key = SLOT_HEADER_ALIASES[String(h).trim().toLowerCase().replace(/\s+/g, " ")];
+        if (key && columns[key] === undefined) columns[key] = i;
+      });
+      const missing = [["paperId", "Paper ID"], ["start", "Start Time"], ["end", "End Time"]].filter(([k]) => columns[k] === undefined).map(([, l]) => l);
+      if (missing.length) return back(`The file is missing the column(s): ${missing.join(", ")}.`);
+
+      const papers = await loadTrackOralPapers(conferenceId, groupKey);
+      const byNumber = new Map(papers.map((p) => [Number(p.paper_number), p]));
+      const errors = [];
+      const slots = [];
+      const seen = new Set();
+      for (let r = 1; r < table.length; r++) {
+        const cell = (key) => (columns[key] === undefined ? "" : String(table[r][columns[key]] ?? "").trim());
+        const line = `Row ${r + 1}`;
+        const rawId = cell("paperId");
+        if (!/^\d+$/.test(rawId)) { errors.push(`${line}: "${rawId}" is not a Paper ID.`); continue; }
+        const paperId = formatPaperId(Number(rawId));
+        const paper = byNumber.get(Number(rawId));
+        if (!paper) { errors.push(`${line}: Paper ${paperId} is not an oral presentation paper of this Track.`); continue; }
+        const rawDate = cell("date");
+        const date = rawDate ? parseSlotDate(rawDate) : paper.presentation_date;
+        if (!date) {
+          errors.push(rawDate
+            ? `${line}: "${rawDate}" is not a valid date (use DD-MM-YYYY).`
+            : `${line}: Paper ${paperId} has no date, and its subject area has no session date.`);
+          continue;
+        }
+        const start = parseSlotTime(cell("start"));
+        const end = parseSlotTime(cell("end"));
+        if (!start || !end) { errors.push(`${line}: Start and End Time must be times like 10:30 or 2:15 PM.`); continue; }
+        if (end <= start) { errors.push(`${line}: End Time must be after Start Time.`); continue; }
+        const rawMode = cell("mode").toLowerCase();
+        if (rawMode && rawMode !== "online" && rawMode !== "offline") { errors.push(`${line}: Mode must be Online or Offline.`); continue; }
+        if (seen.has(paper.submission_id)) { errors.push(`${line}: Paper ${paperId} appears more than once.`); continue; }
+        seen.add(paper.submission_id);
+        slots.push({ submissionId: paper.submission_id, date, start, end, mode: rawMode ? rawMode[0].toUpperCase() + rawMode.slice(1) : null });
+      }
+      if (errors.length) {
+        const shown = errors.slice(0, 10).join(" ");
+        return back(`Nothing was imported. Please fix ${errors.length === 1 ? "this problem" : `these ${errors.length} problems`} and upload again: ${shown}${errors.length > 10 ? ` (and ${errors.length - 10} more)` : ""}`);
+      }
+
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        for (const s of slots) {
+          await client.query(
+            `insert into presentation_slots (submission_id, slot_date, start_time, end_time, mode)
+             values ($1, $2, $3, $4, $5)
+             on conflict (submission_id) do update
+               set slot_date = excluded.slot_date, start_time = excluded.start_time,
+                   end_time = excluded.end_time, mode = excluded.mode, updated_at = now()`,
+            [s.submissionId, s.date, s.start, s.end, s.mode]
+          );
+        }
+        await client.query("COMMIT");
+      } catch (txErr) {
+        await client.query("ROLLBACK");
+        throw txErr;
+      } finally {
+        client.release();
+      }
+      return back(`Schedule imported: ${slots.length === 1 ? "1 paper now has" : `${slots.length} papers now have`} a presentation slot.`);
+    } catch (error) {
+      console.error("Error importing presentation slots:", error);
+      return back("Something went wrong while importing the schedule.");
+    }
+  });
+});
 
 
 

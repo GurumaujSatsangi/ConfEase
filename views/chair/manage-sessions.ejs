@@ -35,6 +35,29 @@
                 <div id="track-collapse-<%= groupIdx %>" class="accordion-collapse collapse <%= groupIdx === 0 ? 'show' : '' %>" aria-labelledby="track-heading-<%= groupIdx %>">
                   <div class="accordion-body">
 
+                    <% const slotGroupKey = group.groupId || 'none'; %>
+                    <div class="border rounded p-3 mb-3 bg-light">
+                      <h6 class="mb-2"><i class="bi bi-calendar2-week me-1"></i> Import Paper-wise Schedule</h6>
+                      <form method="post" action="/chair/dashboard/presentation-slots/<%= conference.conference_id %>/import" enctype="multipart/form-data" class="row g-2 align-items-center">
+                        <input type="hidden" name="group_id" value="<%= slotGroupKey %>">
+                        <div class="col-md-6">
+                          <input type="file" name="file" accept=".csv,text/csv" class="form-control form-control-sm" required>
+                        </div>
+                        <div class="col-md-auto">
+                          <button type="submit" class="btn btn-primary btn-sm"><i class="bi bi-upload"></i> Import CSV</button>
+                          <a href="/chair/dashboard/presentation-slots/<%= conference.conference_id %>/template?group=<%= encodeURIComponent(slotGroupKey) %>" class="btn btn-outline-secondary btn-sm">
+                            <i class="bi bi-download"></i> Download Template
+                          </a>
+                        </div>
+                      </form>
+                      <p class="small text-muted mt-2 mb-0">
+                        Columns: <b>Paper ID</b>, <b>Date</b> (DD-MM-YYYY), <b>Start Time</b>, <b>End Time</b> (e.g. 10:30 or 2:15 PM) and <b>Mode</b> (Online/Offline).
+                        If Date is empty, the subject area's session date is used; if Mode is empty, the author's registered mode is shown.
+                        The template lists this Track's oral papers. If any row has a problem, nothing is imported. Importing a paper again replaces its slot.
+                        Authors see their slot as "My Presentation Slot" on their submission.
+                      </p>
+                    </div>
+
                     <div class="accordion" id="subjectAreaAccordion-<%= groupIdx %>">
                       <% group.subjectAreas.forEach(function(track, saIdx) {
                         var trackCount = 0;
@@ -78,6 +101,31 @@
                                 </tbody>
                               </table>
                             </div>
+
+                            <h6 class="mt-3"><i class="bi bi-calendar2-week me-1"></i> Paper-wise Schedule</h6>
+                            <% if (track.presentationSlots && track.presentationSlots.length > 0) { %>
+                              <div class="table-responsive">
+                                <table class="table table-sm table-bordered mb-0">
+                                  <thead class="table-light">
+                                    <tr><th>Paper ID</th><th>Paper Title</th><th>Date</th><th>Start Time</th><th>End Time</th><th>Mode</th></tr>
+                                  </thead>
+                                  <tbody>
+                                    <% track.presentationSlots.forEach(function(slot) { %>
+                                      <tr>
+                                        <td><%= slot.paperId %></td>
+                                        <td><%= slot.title %></td>
+                                        <td><%= slot.date %></td>
+                                        <td><%= slot.start %></td>
+                                        <td><%= slot.end %></td>
+                                        <td><%= slot.mode || 'As registered' %></td>
+                                      </tr>
+                                    <% }); %>
+                                  </tbody>
+                                </table>
+                              </div>
+                            <% } else { %>
+                              <p class="small text-muted mb-0">No paper-wise schedule imported yet.</p>
+                            <% } %>
 
                             <!-- Leaderboard Accordion -->
                             <div class="accordion mt-4" id="accordion-<%= idx %>">

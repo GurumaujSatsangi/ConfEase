@@ -322,6 +322,14 @@
                                 <li><a href="/submission/rejected-reviews/<%= submission.submission_id %>" target="_blank">Reviews</a></li>
                             </ul>
                         <% } %>
+                        <% if (submission.presentationSlot) { %>
+                            <div class="mt-2 p-2 border rounded small text-start">
+                                <strong>My Presentation Slot:</strong><br>
+                                Date: <%= submission.presentationSlot.date %><br>
+                                Time: <%= submission.presentationSlot.start %> to <%= submission.presentationSlot.end %>
+                                <% if (submission.presentationSlot.mode) { %><br>Mode: <%= submission.presentationSlot.mode %><% } %>
+                            </div>
+                        <% } %>
                         <% if (submission.plagiarismReportUrl) { %>
                             <ul class="submission-action-list">
                                 <li><a href="<%= submission.plagiarismReportUrl %>" target="_blank" rel="noopener">DrillBit AI &amp; Plagiarism Report</a></li>
