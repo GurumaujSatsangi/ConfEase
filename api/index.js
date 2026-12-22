@@ -11418,10 +11418,11 @@ async function loadRegistrationsDashboardData(conferenceId) {
   const statusCounts = await pool.query(
     `select
        count(*) filter (where submission_status = ANY($2)) as accepted_count,
-       count(*) filter (where submission_status = ANY($3)) as fcrp_count
+       count(*) filter (where submission_status = ANY($3)) as fcrp_count,
+       count(*) filter (where submission_status = ANY($4)) as fcrp_pending_count
      from submissions
      where conference_id = $1`,
-    [conferenceId, ACCEPTED_LINEAGE_STATUSES, FCRP_LINEAGE_STATUSES]
+    [conferenceId, ACCEPTED_LINEAGE_STATUSES, FCRP_LINEAGE_STATUSES, CAMERA_READY_ALLOWED_STATUSES]
   );
 
   const registrationCounts = await pool.query(
@@ -11490,6 +11491,7 @@ async function loadRegistrationsDashboardData(conferenceId) {
     counts: {
       accepted: Number(statusCounts.rows[0].accepted_count),
       fcrpSubmitted: Number(statusCounts.rows[0].fcrp_count),
+      fcrpPending: Number(statusCounts.rows[0].fcrp_pending_count),
       registered: Number(registrationCounts.rows[0].registered_count),
       online: Number(registrationCounts.rows[0].online_count),
       offline: Number(registrationCounts.rows[0].offline_count),
@@ -11718,33 +11720,77 @@ app.post("/chair/dashboard/reset-registration/:id", checkChairAuth, async (req, 
 });
 
 // One email per paper: to the primary author, with the co-authors on CC.
-async function sendRegistrationReminderEmail(submission, conference) {
+// `pending` names what is missing in the subject; `opening` and `action` are
+// the HTML before and after the paper's details.
+async function sendPaperReminderEmail(submission, conference, { pending, opening, action }) {
   const paperId = formatPaperId(submission.paper_number) || "—";
   const [primary, ...coAuthors] = await loadAuthors(submission);
-  const deadline = conference.registration_deadline
-    ? `by <b>${formatLongDate(conference.registration_deadline)} (11:59 PM IST)</b>`
-    : "at the earliest";
   const body =
     `${greeting(primary.name)}<br><br>` +
     `Greetings from the ${userText(conference.title)} Organizing Committee.<br><br>` +
-    `Thank you for submitting the final camera-ready paper for your submission. Our records show that the <b>conference registration for this paper has not been completed yet</b>.<br><br>` +
+    `${opening}<br><br>` +
     `<b>Conference:</b> ${userText(conference.title)}<br>` +
     `<b>Paper ID:</b> ${paperId}<br>` +
     `<b>Paper Title:</b> ${userText(submission.title)}<br><br>` +
-    `Please complete your registration ${deadline}.<br><br>` +
-    `<b>How to register:</b><br>` +
-    `1. Log in to the DEI Conference Management Toolkit (<a href="https://cmt.dei.ac.in">https://cmt.dei.ac.in</a>) using the <b>primary author's account</b>. Only the primary author can register the paper.<br>` +
-    `2. Open the conference page and click <b>Register</b> next to your submission.<br>` +
-    `3. Fill in the registration form and submit it.<br><br>` +
-    `Please make sure that all co-authors have been added to the paper on the portal before you register. The registration details cannot be edited after submission.<br><br>` +
-    `If you have completed the registration in the meantime, please ignore this email.`;
+    action;
   return sendMail(
     primary.email,
-    `REMINDER: Conference Registration Pending | Paper ID: ${paperId} | ${conference.title}`,
+    `REMINDER: ${pending} Pending | Paper ID: ${paperId} | ${conference.title}`,
     null,
     body,
     coAuthors.length ? coAuthors.map((a) => a.email) : null
   );
+}
+
+// Returns the message for the chair: how many were sent, and which failed.
+async function sendPaperReminders(label, submissions, conference, content) {
+  // All at once: the mailer itself limits the connections and the rate.
+  const results = await Promise.allSettled(submissions.map((s) => sendPaperReminderEmail(s, conference, content)));
+  const failed = [];
+  results.forEach((result, i) => {
+    if (result.status === "fulfilled") return;
+    const paperId = formatPaperId(submissions[i].paper_number) || submissions[i].title;
+    console.error(`Error sending the ${label} reminder for paper ${paperId}:`, result.reason);
+    failed.push(paperId);
+  });
+  const sent = submissions.length - failed.length;
+  return (
+    `${label} reminder sent for ${sent} ${sent === 1 ? "paper" : "papers"}.` +
+    (failed.length ? ` The email could not be sent for: ${failed.join(", ")}.` : "")
+  );
+}
+
+function registrationReminderContent(conference) {
+  const deadline = conference.registration_deadline
+    ? `by <b>${formatLongDate(conference.registration_deadline)} (11:59 PM IST)</b>`
+    : "at the earliest";
+  return {
+    pending: "Conference Registration",
+    opening: `Thank you for submitting the final camera-ready paper for your submission. Our records show that the <b>conference registration for this paper has not been completed yet</b>.`,
+    action:
+      `Please complete your registration ${deadline}.<br><br>` +
+      `<b>How to register:</b><br>` +
+      `1. Log in to the DEI Conference Management Toolkit (<a href="https://cmt.dei.ac.in">https://cmt.dei.ac.in</a>) using the <b>primary author's account</b>. Only the primary author can register the paper.<br>` +
+      `2. Open the conference page and click <b>Register</b> next to your submission.<br>` +
+      `3. Fill in the registration form and submit it.<br><br>` +
+      `Please make sure that all co-authors have been added to the paper on the portal before you register. The registration details cannot be edited after submission.<br><br>` +
+      `If you have completed the registration in the meantime, please ignore this email.`,
+  };
+}
+
+function cameraReadyReminderContent(conference) {
+  return {
+    pending: "Final Camera Ready Paper Submission",
+    opening: `Congratulations once again on the acceptance of your paper. Our records show that the <b>final camera-ready paper has not been submitted yet</b>.`,
+    action:
+      `Please submit your final camera-ready paper by <b>${formatLongDate(conference.camera_ready_paper_submission)} (11:59 PM IST)</b>.<br><br>` +
+      `<b>How to submit:</b><br>` +
+      `1. Log in to the DEI Conference Management Toolkit (<a href="https://cmt.dei.ac.in">https://cmt.dei.ac.in</a>) using the <b>primary author's account</b>. Only the primary author can submit the final camera-ready paper.<br>` +
+      `2. Open the conference page and click <b>Submit Final Camera Ready Paper</b> in the status column of your submission.<br>` +
+      `3. Upload the final paper as a PDF (up to 4 MB) and submit it.<br><br>` +
+      `Once the final camera-ready paper has been submitted, a <b>Register</b> button will appear next to your submission. Please complete the conference registration as well.<br><br>` +
+      `If you have submitted the final camera-ready paper in the meantime, please ignore this email.`,
+  };
 }
 
 // Emails the authors of every paper that could be registered but isn't. The
@@ -11773,23 +11819,45 @@ app.post("/chair/dashboard/registration-reminder/:id", checkChairAuth, conferenc
     )).rows;
     if (!submissions.length) return back("Every paper with a final camera ready submission is already registered. No reminders were sent.");
 
-    // All at once: the mailer itself limits the connections and the rate.
-    const results = await Promise.allSettled(submissions.map((s) => sendRegistrationReminderEmail(s, conference)));
-    const failed = [];
-    results.forEach((result, i) => {
-      if (result.status === "fulfilled") return;
-      const paperId = formatPaperId(submissions[i].paper_number) || submissions[i].title;
-      console.error(`Error sending the registration reminder for paper ${paperId}:`, result.reason);
-      failed.push(paperId);
-    });
-    const sent = submissions.length - failed.length;
-    return back(
-      `Registration reminder sent for ${sent} ${sent === 1 ? "paper" : "papers"}.` +
-      (failed.length ? ` The email could not be sent for: ${failed.join(", ")}.` : "")
-    );
+    return back(await sendPaperReminders("Registration", submissions, conference, registrationReminderContent(conference)));
   } catch (err) {
     console.error("Error sending registration reminders:", err);
     return res.redirect("/chair/dashboard?message=Error sending the registration reminders.");
+  }
+});
+
+// Emails the authors of every accepted paper whose final camera ready paper
+// (FCRP) is still missing.
+app.post("/chair/dashboard/fcrp-reminder/:id", checkChairAuth, conferenceOperationCooldown("fcrp-reminder", 60), async (req, res) => {
+  try {
+    if (!(await chairOwnsConference(req.user.email, req.params.id))) {
+      return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+    }
+    const back = (message) => res.redirect(`/chair/dashboard/registrations/${req.params.id}?message=${encodeURIComponent(message)}`);
+    const conference = (await pool.query(
+      "select title, camera_ready_paper_submission from conferences where conference_id = $1",
+      [req.params.id]
+    )).rows[0];
+    // Unlike registration, the portal takes no camera ready paper without a deadline.
+    if (!conference.camera_ready_paper_submission) {
+      return back("The final camera ready deadline is not set, so the authors could not submit. Please set it first. No reminders were sent.");
+    }
+    if (getCurrentDateIST() > formatDateISO(conference.camera_ready_paper_submission)) {
+      return back("The final camera ready deadline has passed, so the authors could not submit. Please extend the deadline first. No reminders were sent.");
+    }
+    const submissions = (await pool.query(
+      `select title, primary_author, co_authors, paper_number
+       from submissions
+       where conference_id = $1 and submission_status = ANY($2)
+       order by paper_number`,
+      [req.params.id, CAMERA_READY_ALLOWED_STATUSES]
+    )).rows;
+    if (!submissions.length) return back("Every accepted paper already has a final camera ready submission. No reminders were sent.");
+
+    return back(await sendPaperReminders("FCRP", submissions, conference, cameraReadyReminderContent(conference)));
+  } catch (err) {
+    console.error("Error sending FCRP reminders:", err);
+    return res.redirect("/chair/dashboard?message=Error sending the FCRP reminders.");
   }
 });
 

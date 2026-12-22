@@ -52,7 +52,12 @@
           <a href="/chair/dashboard/registrations/<%= conference.conference_id %>/export" class="btn btn-outline-success">
             <i class="bi bi-file-earmark-excel"></i> Export as Excel
           </a>
-          <form method="POST" action="/chair/dashboard/registration-reminder/<%= conference.conference_id %>" id="registrationReminderForm" data-count="<%= reminderCount %>">
+          <form method="POST" action="/chair/dashboard/fcrp-reminder/<%= conference.conference_id %>" class="reminder-form" data-count="<%= counts.fcrpPending %>" data-title="Send FCRP reminder?" data-which="accepted for oral or poster presentation but with no final camera ready submission">
+            <button type="submit" class="btn btn-primary" <%= counts.fcrpPending ? '' : 'disabled' %>>
+              <i class="bi bi-envelope"></i> Send FCRP Reminder
+            </button>
+          </form>
+          <form method="POST" action="/chair/dashboard/registration-reminder/<%= conference.conference_id %>" class="reminder-form" data-count="<%= reminderCount %>" data-title="Send registration reminder?" data-which="with a final camera ready submission but no registration">
             <button type="submit" class="btn btn-primary" <%= reminderCount ? '' : 'disabled' %>>
               <i class="bi bi-envelope"></i> Send Registration Reminder
             </button>
@@ -171,21 +176,23 @@
 
     <script>
       // Must come before script.js, so these run ahead of its loading modal.
-      document.getElementById('registrationReminderForm').addEventListener('submit', async function (e) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        const count = Number(this.dataset.count);
-        const sure = await Swal.fire({
-          icon: 'question',
-          title: 'Send registration reminder?',
-          text: 'An email will be sent for ' + count + (count === 1 ? ' paper' : ' papers') + ' with a final camera ready submission but no registration. It goes to the primary author, with the co-authors on CC.',
-          showCancelButton: true,
-          confirmButtonText: 'Send',
-          cancelButtonText: 'Cancel',
+      document.querySelectorAll('form.reminder-form').forEach(function (form) {
+        form.addEventListener('submit', async function (e) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          const count = Number(form.dataset.count);
+          const sure = await Swal.fire({
+            icon: 'question',
+            title: form.dataset.title,
+            text: 'An email will be sent for ' + count + (count === 1 ? ' paper ' : ' papers ') + form.dataset.which + '. It goes to the primary author, with the co-authors on CC.',
+            showCancelButton: true,
+            confirmButtonText: 'Send',
+            cancelButtonText: 'Cancel',
+          });
+          if (!sure.isConfirmed) return;
+          Swal.fire({ title: 'Sending…', text: 'This can take a minute. Please keep this page open.', allowOutsideClick: false, showConfirmButton: false, didOpen: function () { Swal.showLoading(); } });
+          form.submit();
         });
-        if (!sure.isConfirmed) return;
-        Swal.fire({ title: 'Sending…', text: 'This can take a minute. Please keep this page open.', allowOutsideClick: false, showConfirmButton: false, didOpen: function () { Swal.showLoading(); } });
-        this.submit();
       });
       document.querySelectorAll('form.reset-registration-form').forEach(function (form) {
         form.addEventListener('submit', async function (e) {

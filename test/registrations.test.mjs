@@ -167,7 +167,7 @@ test("the registration reminder emails only the authors of papers that can still
   try {
     const html = await (await get(`/chair/dashboard/registrations/${conferenceId}`, chairToken)).text();
     assert.match(html, /Send Registration Reminder/);
-    assert.match(html, /data-count="1"/, "neither the registered nor the scored paper counts");
+    assert.match(html, /registration-reminder\/[^>]*data-count="1"/, "neither the registered nor the scored paper counts");
 
     const otherChair = jwt.sign({ typ: "chair", email: "registrations-other-chair@example.com", name: "Other Chair", user_id: 2, role: "chair" }, secret, { expiresIn: "5m" });
     assert.match(await remind(otherChair), /not authorized/);
@@ -203,6 +203,58 @@ test("the registration reminder emails only the authors of papers that can still
     testForcedFailures.clear();
     await pool.query("delete from registration where submission_id = $1", [unregisteredSubmissionId]);
     await setConference(original, null);
+  }
+});
+
+test("the FCRP reminder emails only the authors of accepted papers without a camera ready submission", async () => {
+  const remind = async (token) => {
+    const res = await fetch(`${base}/chair/dashboard/fcrp-reminder/${conferenceId}`, { method: "POST", redirect: "manual", headers: { Authorization: `Bearer ${token}` } });
+    return decodeURIComponent(res.headers.get("location") || "");
+  };
+  const setDeadline = (date) => pool.query("update conferences set camera_ready_paper_submission = $2 where conference_id = $1", [conferenceId, date]);
+  const setStatus = (status) => pool.query("update submissions set submission_status = $2 where conference_id = $1 and paper_code = 'RGA3'", [conferenceId, status]);
+  await pool.query("update submissions set co_authors = $2 where conference_id = $1 and paper_code = 'RGA3'", [conferenceId, [authorBEmail]]);
+  testSentEmails.length = 0;
+  try {
+    const html = await (await get(`/chair/dashboard/registrations/${conferenceId}`, chairToken)).text();
+    assert.match(html, /Send FCRP Reminder/);
+    assert.match(html, /fcrp-reminder\/[^>]*data-count="1"/);
+
+    const otherChair = jwt.sign({ typ: "chair", email: "registrations-other-chair@example.com", name: "Other Chair", user_id: 2, role: "chair" }, secret, { expiresIn: "5m" });
+    await setDeadline("2099-12-22");
+    assert.match(await remind(otherChair), /not authorized/);
+    await setDeadline(null);
+    assert.match(await remind(chairToken), /deadline is not set.*No reminders were sent/);
+    await setDeadline("2000-01-01");
+    assert.match(await remind(chairToken), /deadline has passed.*No reminders were sent/);
+    assert.equal(testSentEmails.length, 0);
+
+    await setDeadline("2099-12-22");
+    assert.match(await remind(chairToken), /FCRP reminder sent for 1 paper\.$/);
+    await setStatus("Accepted for Poster Presentation");
+    assert.match(await remind(chairToken), /FCRP reminder sent for 1 paper\.$/);
+    assert.equal(testSentEmails.length, 2);
+    for (const mail of testSentEmails) {
+      assert.equal(mail.to, authorAEmail);
+      assert.deepEqual(mail.cc, [authorBEmail]);
+      assert.match(mail.subject, /^REMINDER: Final Camera Ready Paper Submission Pending \| Paper ID: 0103 \| /);
+      for (const part of ["Dear Author A,", "Paper Title: Accepted Not Yet FCRP", "by 22 December 2099 (11:59 PM IST).", "Submit Final Camera Ready Paper", "please ignore this email."]) {
+        assert.ok(mail.text.includes(part), `${part}\n---\n${mail.text}`);
+      }
+    }
+
+    testForcedFailures.add(authorAEmail);
+    assert.match(await remind(chairToken), /sent for 0 papers\. The email could not be sent for: 0103\./);
+    testForcedFailures.clear();
+
+    testSentEmails.length = 0;
+    await setStatus("Rejected");
+    assert.match(await remind(chairToken), /already has a final camera ready submission\. No reminders were sent/);
+    assert.equal(testSentEmails.length, 0);
+  } finally {
+    testForcedFailures.clear();
+    await setStatus("Accepted for Oral Presentation");
+    await setDeadline(null);
   }
 });
 
