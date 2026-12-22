@@ -47,12 +47,18 @@
       </div>
 
       <div class="row mb-3 align-items-end">
-        <div class="col-md-4">
+        <% const reminderCount = rows.filter((row) => row.canRemind).length; %>
+        <div class="col-md-8 d-flex flex-wrap gap-2 mb-2 mb-md-0">
           <a href="/chair/dashboard/registrations/<%= conference.conference_id %>/export" class="btn btn-outline-success">
             <i class="bi bi-file-earmark-excel"></i> Export as Excel
           </a>
+          <form method="POST" action="/chair/dashboard/registration-reminder/<%= conference.conference_id %>" id="registrationReminderForm" data-count="<%= reminderCount %>">
+            <button type="submit" class="btn btn-primary" <%= reminderCount ? '' : 'disabled' %>>
+              <i class="bi bi-envelope"></i> Send Registration Reminder
+            </button>
+          </form>
         </div>
-        <div class="col-md-4 offset-md-4">
+        <div class="col-md-4">
           <div class="form-group">
             <label for="registrationStatusFilter">Filter by Registration Status</label>
             <select id="registrationStatusFilter" class="form-control">
@@ -164,7 +170,23 @@
     </div>
 
     <script>
-      // Must come before script.js, so this runs ahead of its loading modal.
+      // Must come before script.js, so these run ahead of its loading modal.
+      document.getElementById('registrationReminderForm').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const count = Number(this.dataset.count);
+        const sure = await Swal.fire({
+          icon: 'question',
+          title: 'Send registration reminder?',
+          text: 'An email will be sent for ' + count + (count === 1 ? ' paper' : ' papers') + ' with a final camera ready submission but no registration. It goes to the primary author, with the co-authors on CC.',
+          showCancelButton: true,
+          confirmButtonText: 'Send',
+          cancelButtonText: 'Cancel',
+        });
+        if (!sure.isConfirmed) return;
+        Swal.fire({ title: 'Sending…', text: 'This can take a minute. Please keep this page open.', allowOutsideClick: false, showConfirmButton: false, didOpen: function () { Swal.showLoading(); } });
+        this.submit();
+      });
       document.querySelectorAll('form.reset-registration-form').forEach(function (form) {
         form.addEventListener('submit', async function (e) {
           e.preventDefault();

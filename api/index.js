@@ -11476,6 +11476,7 @@ async function loadRegistrationsDashboardData(conferenceId) {
     registered: s.mode_of_presentation != null,
     // Once scored or presented, the author could not register again.
     canReset: s.mode_of_presentation != null && REGISTRATION_STATUSES.includes(s.submission_status),
+    canRemind: s.mode_of_presentation == null && REGISTRATION_STATUSES.includes(s.submission_status),
     modeOfPresentation: s.mode_of_presentation,
     linkToVideo: s.link_to_video,
     attendingOffline: s.attending_offline,
@@ -11627,15 +11628,23 @@ app.get("/chair/dashboard/poster/:id", checkChairAuth, async (req, res) => {
 
 const MAX_RESET_REMARKS_LENGTH = 2000;
 
+// "22 December 2026"
+function formatLongDate(date) {
+  return new Date(formatDateISO(date)).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+}
+
+// sendMail() cuts a body off at "In case of ", as an old-style sign-off; the
+// non-breaking space keeps text typed by a user from triggering that.
+function userText(value) {
+  return escapeHtml(value).replace(/case of /gi, (m) => m.replace(" ", "&nbsp;"));
+}
+
 // Tells the authors that they have to register again, and why.
 async function sendRegistrationResetEmail(submission, conference, remarks) {
   const paperId = formatPaperId(submission.paper_number) || "—";
   const deadline = conference.registration_deadline
-    ? `by <b>${new Date(formatDateISO(conference.registration_deadline)).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" })}</b>`
+    ? `by <b>${formatLongDate(conference.registration_deadline)}</b>`
     : "at the earliest";
-  // sendMail() cuts a body off at "In case of ", as an old-style sign-off;
-  // the non-breaking space keeps the chair's own words from triggering that.
-  const userText = (value) => escapeHtml(value).replace(/case of /gi, (m) => m.replace(" ", "&nbsp;"));
   const body =
     `${greeting(await getUserDisplayName(submission.primary_author))}<br><br>` +
     `This is to inform you that the Conference Admin has reset the registration of your submission. Your earlier registration is no longer valid, and you are required to register again.<br><br>` +
@@ -11705,6 +11714,82 @@ app.post("/chair/dashboard/reset-registration/:id", checkChairAuth, async (req, 
   } catch (err) {
     console.error("Error resetting registration:", err);
     return res.redirect("/chair/dashboard?message=Error resetting the registration.");
+  }
+});
+
+// One email per paper: to the primary author, with the co-authors on CC.
+async function sendRegistrationReminderEmail(submission, conference) {
+  const paperId = formatPaperId(submission.paper_number) || "—";
+  const [primary, ...coAuthors] = await loadAuthors(submission);
+  const deadline = conference.registration_deadline
+    ? `by <b>${formatLongDate(conference.registration_deadline)} (11:59 PM IST)</b>`
+    : "at the earliest";
+  const body =
+    `${greeting(primary.name)}<br><br>` +
+    `Greetings from the ${userText(conference.title)} Organizing Committee.<br><br>` +
+    `Thank you for submitting the final camera-ready paper for your submission. Our records show that the <b>conference registration for this paper has not been completed yet</b>.<br><br>` +
+    `<b>Conference:</b> ${userText(conference.title)}<br>` +
+    `<b>Paper ID:</b> ${paperId}<br>` +
+    `<b>Paper Title:</b> ${userText(submission.title)}<br><br>` +
+    `Please complete your registration ${deadline}.<br><br>` +
+    `<b>How to register:</b><br>` +
+    `1. Log in to the DEI Conference Management Toolkit (<a href="https://cmt.dei.ac.in">https://cmt.dei.ac.in</a>) using the <b>primary author's account</b>. Only the primary author can register the paper.<br>` +
+    `2. Open the conference page and click <b>Register</b> next to your submission.<br>` +
+    `3. Fill in the registration form and submit it.<br><br>` +
+    `Please make sure that all co-authors have been added to the paper on the portal before you register. The registration details cannot be edited after submission.<br><br>` +
+    `If you have completed the registration in the meantime, please ignore this email.`;
+  return sendMail(
+    primary.email,
+    `REMINDER: Conference Registration Pending | Paper ID: ${paperId} | ${conference.title}`,
+    null,
+    body,
+    coAuthors.length ? coAuthors.map((a) => a.email) : null
+  );
+}
+
+// Emails the authors of every paper that could be registered but isn't. The
+// cooldown keeps a double click from emailing everyone twice.
+app.post("/chair/dashboard/registration-reminder/:id", checkChairAuth, conferenceOperationCooldown("registration-reminder", 60), async (req, res) => {
+  try {
+    if (!(await chairOwnsConference(req.user.email, req.params.id))) {
+      return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+    }
+    const back = (message) => res.redirect(`/chair/dashboard/registrations/${req.params.id}?message=${encodeURIComponent(message)}`);
+    const conference = (await pool.query(
+      "select title, registration_deadline from conferences where conference_id = $1",
+      [req.params.id]
+    )).rows[0];
+    // The authors would be told to register but find the form closed.
+    if (conference.registration_deadline && getCurrentDateIST() > formatDateISO(conference.registration_deadline)) {
+      return back("The registration deadline has passed, so the authors could not register. Please extend the deadline first. No reminders were sent.");
+    }
+    const submissions = (await pool.query(
+      `select s.title, s.primary_author, s.co_authors, s.paper_number
+       from submissions s
+       where s.conference_id = $1 and s.submission_status = ANY($2)
+         and not exists (select 1 from registration r where r.submission_id = s.submission_id)
+       order by s.paper_number`,
+      [req.params.id, REGISTRATION_STATUSES]
+    )).rows;
+    if (!submissions.length) return back("Every paper with a final camera ready submission is already registered. No reminders were sent.");
+
+    // All at once: the mailer itself limits the connections and the rate.
+    const results = await Promise.allSettled(submissions.map((s) => sendRegistrationReminderEmail(s, conference)));
+    const failed = [];
+    results.forEach((result, i) => {
+      if (result.status === "fulfilled") return;
+      const paperId = formatPaperId(submissions[i].paper_number) || submissions[i].title;
+      console.error(`Error sending the registration reminder for paper ${paperId}:`, result.reason);
+      failed.push(paperId);
+    });
+    const sent = submissions.length - failed.length;
+    return back(
+      `Registration reminder sent for ${sent} ${sent === 1 ? "paper" : "papers"}.` +
+      (failed.length ? ` The email could not be sent for: ${failed.join(", ")}.` : "")
+    );
+  } catch (err) {
+    console.error("Error sending registration reminders:", err);
+    return res.redirect("/chair/dashboard?message=Error sending the registration reminders.");
   }
 });
 

@@ -155,6 +155,57 @@ test("the Excel export returns an .xlsx file with one row per final-camera-ready
   assert.equal(scoredRow[6], "Not Registered");
 });
 
+test("the registration reminder emails only the authors of papers that can still be registered", async () => {
+  const remind = async (token) => {
+    const res = await fetch(`${base}/chair/dashboard/registration-reminder/${conferenceId}`, { method: "POST", redirect: "manual", headers: { Authorization: `Bearer ${token}` } });
+    return decodeURIComponent(res.headers.get("location") || "");
+  };
+  const original = (await pool.query("select title from conferences where conference_id = $1", [conferenceId])).rows[0].title;
+  const setConference = (title, deadline) => pool.query("update conferences set title = $2, registration_deadline = $3 where conference_id = $1", [conferenceId, title, deadline]);
+  await pool.query("update submissions set title = 'In Case of <b> & C', co_authors = $2 where submission_id = $1", [unregisteredSubmissionId, [authorAEmail]]);
+  testSentEmails.length = 0;
+  try {
+    const html = await (await get(`/chair/dashboard/registrations/${conferenceId}`, chairToken)).text();
+    assert.match(html, /Send Registration Reminder/);
+    assert.match(html, /data-count="1"/, "neither the registered nor the scored paper counts");
+
+    const otherChair = jwt.sign({ typ: "chair", email: "registrations-other-chair@example.com", name: "Other Chair", user_id: 2, role: "chair" }, secret, { expiresIn: "5m" });
+    assert.match(await remind(otherChair), /not authorized/);
+    await setConference("R&D Conference", "2000-01-01");
+    assert.match(await remind(chairToken), /deadline has passed.*No reminders were sent/);
+    assert.equal(testSentEmails.length, 0);
+
+    await setConference("R&D Conference", "2099-12-22");
+    assert.match(await remind(chairToken), /reminder sent for 1 paper\.$/);
+    assert.equal(testSentEmails.length, 1);
+    const [mail] = testSentEmails;
+    assert.equal(mail.to, authorBEmail);
+    assert.deepEqual(mail.cc, [authorAEmail]);
+    assert.equal(mail.subject, "REMINDER: Conference Registration Pending | Paper ID: 0102 | R&D Conference");
+    for (const part of ["Dear Author B,", "Conference: R&D Conference", "Paper Title: In Case of <b> & C", "by 22 December 2099 (11:59 PM IST).", "please ignore this email."]) {
+      assert.ok(mail.text.includes(part), `${part}\n---\n${mail.text}`);
+    }
+    assert.doesNotMatch(mail.text, /Presentation Type|keep the following ready/);
+
+    await setConference("R&D Conference", null);
+    await remind(chairToken);
+    assert.ok(testSentEmails[1].text.includes("complete your registration at the earliest."));
+
+    testForcedFailures.add(authorBEmail);
+    assert.match(await remind(chairToken), /sent for 0 papers\. The email could not be sent for: 0102\./);
+    testForcedFailures.clear();
+
+    await pool.query("insert into registration (conference_id, submission_id, mode_of_presentation) values ($1,$2,'Offline')", [conferenceId, unregisteredSubmissionId]);
+    testSentEmails.length = 0;
+    assert.match(await remind(chairToken), /already registered\. No reminders were sent/);
+    assert.equal(testSentEmails.length, 0);
+  } finally {
+    testForcedFailures.clear();
+    await pool.query("delete from registration where submission_id = $1", [unregisteredSubmissionId]);
+    await setConference(original, null);
+  }
+});
+
 // Runs last: it clears the registration the tests above rely on.
 test("resetting a registration clears only what the author submitted, and emails the remarks", async () => {
   const id = registeredSubmissionId;
