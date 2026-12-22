@@ -203,6 +203,22 @@ test("set-poster-session: removed coordinators lose the role, re-saving the same
   const afterRemoval = (await roles(conferenceId)).filter((r) => r.role === "poster_presentation_coordinator").map((r) => r.email_id);
   assert.deepEqual(afterRemoval, ["x@example.com"], "y@ must be revoked once removed from the coordinator list");
 
+  // Coordinators and the meeting link are optional: saving them empty
+  // clears both and revokes the last coordinator.
+  await post(`/chair/dashboard/set-poster-session/${conferenceId}`, {
+    conference_id: conferenceId,
+    session_date: "2027-01-01",
+    start_time: "10:00",
+    end_time: "11:00",
+    coordinators: "",
+    vc_link: "  ",
+  });
+  const cleared = (await pool.query("select date, coodinators, vc_link from poster_session where conference_id = $1", [conferenceId])).rows[0];
+  assert.ok(cleared.date, "the session date is still saved");
+  assert.deepEqual(cleared.coodinators, []);
+  assert.equal(cleared.vc_link, null);
+  assert.equal((await roles(conferenceId)).filter((r) => r.role === "poster_presentation_coordinator").length, 0);
+
   await pool.query("delete from poster_session where conference_id = $1", [conferenceId]);
 });
 

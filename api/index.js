@@ -4806,7 +4806,7 @@ try {
        coodinators = $4,
        vc_link=$5
    WHERE conference_id = $6;`,
-  [session_date, start_time, end_time, coordinatorArray, vc_link, conference_id]
+  [session_date, start_time, end_time, coordinatorArray, String(vc_link || "").trim() || null, conference_id]
   );
   for (const removed of coordinatorDiff.removed) {
     await posterClient.query(
