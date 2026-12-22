@@ -1398,7 +1398,10 @@ function deadlineClosed(deadlineValue) {
 // Bounded in-memory limiter for authentication-sensitive POSTs. Used only when Redis is unavailable.
 const authAttempts = new Map();
 const AUTH_WINDOW_MS = 15 * 60 * 1000;
-const AUTH_MAX_ATTEMPTS = 10;
+// TEMPORARY (2026-12-22): was 10. The proxy in front of the production server
+// hides the visitors' addresses, so all of them share this one count (and
+// MAX_ALLOWED_REQ below). Restore both once the real addresses arrive.
+const AUTH_MAX_ATTEMPTS = 100;
 const AUTH_MAX_KEYS = 10000;
 async function authRateLimitMemory(req, res, next) {
   // Same test-only reasoning as the global rate limiter above - see its
@@ -1665,7 +1668,7 @@ async function clearLoginAttempts(scope, email) {
 // exhausted by one active user, let alone several sharing an IP. Raised to
 // a much more generous ceiling that still meaningfully blocks scripted
 // abuse from a single address.
-const MAX_ALLOWED_REQ = 300;
+const MAX_ALLOWED_REQ = 3000; // TEMPORARY: was 300, see AUTH_MAX_ATTEMPTS
 const MAX_TIME = 60;
 
 // How long the "conferences" list and a user's "My Submissions" list stay
