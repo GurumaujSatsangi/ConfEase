@@ -751,6 +751,24 @@ const SUBMISSION_LIFECYCLE_EMAILS = {
       `<br><br>The latest changes have been saved successfully. You may log in to the DEI CMT portal at <a href='https://cmt.dei.ac.in'>https://cmt.dei.ac.in</a> to review the updated submission details.<br><br>` +
       `Thank you for your continued engagement with ${conferenceName}.`,
   }),
+  submission_updated_by_admin: ({ conferenceName, authorName, title, paperId, paperCode, changes, remarks, updatedAt }) => ({
+    subject: `Submission Updated by Conference Admin – Paper ID: ${paperId} | ${conferenceName}`,
+    body:
+      `${greeting(authorName)}<br><br>` +
+      `Greetings from the ${conferenceName} Organizing Committee.<br><br>` +
+      `This email is to inform you that your submission has been updated on the DEI CMT portal by the conference admin. The updated details of your submission are provided below:<br><br>` +
+      submissionDetailsBlock("Submission Details", [
+        ["Paper Title", title],
+        ["Paper ID", paperId],
+        ["Paper Code", paperCode],
+        ["Changes Made", changes],
+        ["Remarks", remarks ? remarks.replace(/\r?\n/g, "<br>") : remarks],
+        ["Last Updated On", updatedAt],
+      ]) +
+      `<br><br>You may log in to the DEI CMT portal at <a href='https://cmt.dei.ac.in'>https://cmt.dei.ac.in</a> to review the updated submission details.<br><br>` +
+      `If you believe any of these changes are incorrect, please contact the conference organizing committee.<br><br>` +
+      `Thank you for your continued engagement with ${conferenceName}.`,
+  }),
   desk_review_decision: ({ conferenceName, authorName, title, paperId, decision, remarks }) => ({
     subject: `Desk Review Decision – ${paperId} | ${conferenceName}`,
     body:
@@ -11744,6 +11762,115 @@ app.post("/chair/dashboard/change-submission-track/:id", checkChairAuth, async (
   );
 
   return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=Subject Area updated successfully.`);
+});
+
+// Lets a chair correct a submission's title, abstract and/or paper PDF at
+// any status, after the deadline too (authors can only edit their own while
+// it is "Submitted for Review"). Emails the primary author, co-authors in CC,
+// listing what changed; nothing is sent when nothing changed.
+app.post("/chair/dashboard/update-submission/:id", checkChairAuth, (req, res) => {
+  upload.single("file")(req, res, async (err) => {
+    let listUrl = "/chair/dashboard";
+    try {
+      const submissionId = req.params.id;
+      const found = await pool.query(
+        `select conference_id, primary_author, co_authors, title, abstract, paper_number, paper_code,
+                file_public_id, file_resource_type
+           from submissions where submission_id = $1`,
+        [submissionId]
+      );
+      const row = found.rows[0];
+      if (!row || !(await chairOwnsConference(req.user.email, row.conference_id))) {
+        return res.redirect("/chair/dashboard?message=You are not authorized to manage this submission.");
+      }
+      listUrl = `/chair/dashboard/view-submissions/${row.conference_id}`;
+      const back = (message) => res.redirect(`${listUrl}?message=` + encodeURIComponent(message));
+
+      if (err instanceof multer.MulterError) {
+        return back(err.code === "LIMIT_FILE_SIZE"
+          ? "Error: File size exceeds 4MB limit. Please upload a smaller file."
+          : `Error: ${err.message}`);
+      }
+      if (csrfRejectUnlessSkipped(req, res, listUrl)) return;
+
+      const title = String(req.body.title ?? "").trim();
+      const abstract = String(req.body.abstract ?? "").trim();
+      const remarks = String(req.body.remarks ?? "").trim();
+      if (!title || !abstract) return back("Paper Title and Abstract are required.");
+      if (remarks.length > 2000) return back("Remarks must not exceed 2000 characters.");
+      if (req.file && !isAllowedDocument(req.file)) return back("Error: Only PDF files are allowed.");
+
+      const changes = [];
+      if (title !== (row.title || "").trim()) changes.push("Paper Title");
+      if (abstract !== (row.abstract || "").trim()) changes.push("Abstract");
+      if (req.file) changes.push("Paper File");
+      if (changes.length === 0) return back("No changes were made, so no email was sent.");
+
+      const fields = ["title = $1", "abstract = $2"];
+      const values = [title, abstract];
+      if (req.file) {
+        if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+          return back("Upload service is not configured. Please contact the administrator.");
+        }
+        // FILE-04: type:"private" - see getSignedPaperUrl.
+        const uploaded = await uploadBufferToCloudinary(req.file.buffer, {
+          resource_type: "auto",
+          type: "private",
+          folder: "submissions",
+          public_id: `${sanitizeCloudinaryIdSegment(row.primary_author)}-${Date.now()}`,
+        });
+        for (const [column, value] of [
+          ["file_url", uploaded.secure_url],
+          ["file_public_id", uploaded.public_id],
+          ["file_resource_type", uploaded.resource_type],
+          ["file_format", uploaded.format],
+        ]) {
+          values.push(value);
+          fields.push(`${column} = $${values.length}`);
+        }
+      }
+      values.push(submissionId);
+      await pool.query(`update submissions set ${fields.join(", ")} where submission_id = $${values.length}`, values);
+
+      if (req.file) {
+        await deleteSupersededCloudinaryAsset({
+          publicId: row.file_public_id,
+          resourceType: row.file_resource_type,
+          type: "private",
+        });
+      }
+
+      await invalidateConferenceSubmissionCache([row.primary_author, ...(row.co_authors || [])], row.conference_id);
+
+      let emailNote = " The authors have been informed by email.";
+      try {
+        const conference = await pool.query("select title from conferences where conference_id = $1", [row.conference_id]);
+        await sendSubmissionLifecycleEmail(
+          row.primary_author,
+          "submission_updated_by_admin",
+          {
+            authorName: await getUserDisplayName(row.primary_author),
+            conferenceName: conference.rows[0]?.title || "the conference",
+            title,
+            paperId: formatPaperId(row.paper_number),
+            paperCode: row.paper_code,
+            changes: changes.join(", "),
+            remarks,
+            updatedAt: getCurrentDateTimeIST(),
+          },
+          row.co_authors
+        );
+      } catch (emailErr) {
+        console.error("Error emailing authors about chair submission update:", emailErr);
+        emailNote = " But the email to the authors could not be sent.";
+      }
+
+      return back(`Submission updated.${emailNote}`);
+    } catch (error) {
+      console.error("Error updating submission (chair):", error);
+      return res.redirect(`${listUrl}?message=` + encodeURIComponent("Something went wrong while updating the submission."));
+    }
+  });
 });
 
 // Lets a chair add a submission to the conference directly, on behalf of an
