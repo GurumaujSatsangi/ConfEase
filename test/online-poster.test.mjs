@@ -4,7 +4,13 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import jwt from "jsonwebtoken";
 import crypto from "node:crypto";
+import { writeFile, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buffer } from "node:stream/consumers";
 import { PDFParse } from "pdf-parse";
+import { createPosterPdf } from "../posterPdf.js";
+import { readZip } from "../fileChecks.js";
 
 process.env.SKIP_AUTOLISTEN = "1";
 process.env.APP_URL = "https://poster-test.example.com";
@@ -118,9 +124,63 @@ test("the chair downloads a one-page 2 ft x 3 ft poster with the paper's details
   const parsed = await new PDFParse({ data: bytes }).getText();
   assert.equal(parsed.total, 1);
   const text = parsed.text.replace(/\s+/g, " ");
-  for (const part of ["ONLINE_POSTER_TEST_", "Paper ID: 0007", "Asha Poster", "Ravi Poster", "Track: Computing: Vision", `https://poster-test.example.com/online-poster/${registeredId}`]) {
+  for (const part of ["ONLINE_POSTER_TEST_", "Paper ID: 0007", "Asha Poster", "Ravi Poster", "Track: Computing", `https://poster-test.example.com/online-poster/${registeredId}`]) {
     assert.ok(text.includes(part), `missing on the poster: ${part}`);
   }
+  assert.ok(!text.includes("Vision"), "the subject area is left out");
+});
+
+test("the conference title stays on one line of the poster", async () => {
+  const text = async (conferenceTitle) => {
+    const pdf = createPosterPdf({ conferenceTitle, paperId: "0014", title: "T", authors: ["A"], track: null, url: "https://example.com" });
+    return (await new PDFParse({ data: await buffer(pdf) }).getText()).text;
+  };
+  assert.match(await text("Winter Session of DSC 2027"), /^Winter Session of DSC 2027$/m);
+  const long = "The Annual International Conference on Consciousness, Computing and the Systems Sciences of the Future 2027";
+  assert.ok((await text(long)).replace(/\s+/g, " ").includes(long), "a title too long for one line wraps and is not cut");
+});
+
+test("the chair downloads the online posters of the chosen Tracks as a .zip named by Paper ID", async () => {
+  const token = tokenFor(chairEmail);
+  const path = `/chair/dashboard/posters/${conferenceId}/download`;
+  const otherGroup = (await pool.query("insert into conference_groups (conference_id, group_name) values ($1,'School') returning group_id", [conferenceId])).rows[0].group_id;
+  const otherTrack = (await pool.query("insert into conference_tracks (conference_id, track_name, group_id) values ($1,'Kids',$2) returning track_id", [conferenceId, otherGroup])).rows[0].track_id;
+  const add = async (number, track, status, mode) => {
+    const id = (await pool.query(
+      "insert into submissions (conference_id, primary_author, title, paper_code, paper_number, submission_status, track_id) values ($1,$2,'Paper',$3,$4,$5,$6) returning submission_id",
+      [conferenceId, authorEmail, "OP" + crypto.randomBytes(4).toString("hex"), number, status, track]
+    )).rows[0].submission_id;
+    await pool.query("insert into registration (conference_id, submission_id, mode_of_presentation) values ($1,$2,$3)", [conferenceId, id, mode]);
+  };
+  const poster = "Submitted Final Camera Ready Paper for Poster Presentation";
+  await add(20, otherTrack, poster, "Online");
+  await add(21, trackId, "Poster Scored", "Online");
+  await add(22, trackId, poster, "Offline");
+  await add(23, trackId, "Submitted Final Camera Ready Paper for Oral Presentation", "Online");
+  await add(24, null, poster, "Online");
+
+  const names = async (query) => {
+    const res = await get(`${path}?${query}`, { token });
+    assert.equal(res.headers.get("content-type"), "application/zip");
+    const file = join(tmpdir(), `posters-${crypto.randomUUID()}.zip`);
+    await writeFile(file, Buffer.from(await res.arrayBuffer()));
+    try {
+      return (await readZip(file)).map((entry) => entry.fileName).sort();
+    } finally {
+      await unlink(file);
+    }
+  };
+  assert.deepEqual(await names(`tracks=${groupId}`), ["0007.pdf", "0008.pdf", "0021.pdf"]);
+  assert.deepEqual(await names(`tracks=${otherGroup}`), ["0020.pdf"]);
+  assert.deepEqual(await names(`tracks=${groupId}&tracks=${otherGroup}&tracks=none`), ["0007.pdf", "0008.pdf", "0020.pdf", "0021.pdf", "0024.pdf"]);
+
+  const message = async (url, as = token) => decodeURIComponent((await get(url, { token: as })).headers.get("location"));
+  assert.match(await message(path), /select at least one Track/);
+  assert.match(await message(`${path}?tracks=made-up`), /no registered online poster/);
+  assert.match(await message(`${path}?tracks=${groupId}`, tokenFor("online-poster-other@example.com")), /not authorized/);
+
+  const page = await (await get(`/chair/dashboard/registrations/${conferenceId}`, { token })).text();
+  for (const label of ["Computing (3 posters)", "School (1 poster)", "No Track (1 poster)"]) assert.ok(page.includes(label), label);
 });
 
 test("another chair cannot download the poster, and an unregistered paper has none", async () => {

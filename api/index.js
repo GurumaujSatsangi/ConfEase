@@ -30,6 +30,7 @@ import fs from "fs";
 import os from "os";
 import { pipeline } from "stream/promises";
 import { uploadToDrive, deleteDriveFile, isDriveConfigured, driveFileIdFromLink, openDriveFile } from "../drive.js";
+import { buffer as streamToBuffer } from "node:stream/consumers";
 import { createPosterPdf } from "../posterPdf.js";
 import { readZip, paperNumberFromReportName } from "../fileChecks.js";
 
@@ -11445,9 +11446,12 @@ async function loadRegistrationsDashboardData(conferenceId) {
   // list (still registered, just further along) rather than disappear.
   const submissionsResult = await pool.query(
     `select s.submission_id, s.title, s.primary_author, s.co_authors, s.paper_number, s.submission_status,
-            r.mode_of_presentation, r.link_to_video, r.attending_offline, r.ppt_link, r.presenting_author
+            r.mode_of_presentation, r.link_to_video, r.attending_offline, r.ppt_link, r.presenting_author,
+            g.group_id, g.group_name
      from submissions s
      left join registration r on r.submission_id = s.submission_id
+     left join conference_tracks t on t.track_id = s.track_id
+     left join conference_groups g on g.group_id = t.group_id
      where s.conference_id = $1 and s.submission_status = ANY($2)
      order by s.paper_number`,
     [conferenceId, FCRP_LINEAGE_STATUSES]
@@ -11481,6 +11485,10 @@ async function loadRegistrationsDashboardData(conferenceId) {
     // Once scored or presented, the author could not register again.
     canReset: s.mode_of_presentation != null && REGISTRATION_STATUSES.includes(s.submission_status),
     canRemind: s.mode_of_presentation == null && REGISTRATION_STATUSES.includes(s.submission_status),
+    isOnlinePoster: s.mode_of_presentation === "Online" &&
+      ["Submitted Final Camera Ready Paper for Poster Presentation", "Poster Scored"].includes(s.submission_status),
+    trackKey: s.group_id == null ? "none" : String(s.group_id),
+    trackLabel: s.group_name || "No Track",
     modeOfPresentation: s.mode_of_presentation,
     linkToVideo: s.link_to_video,
     attendingOffline: s.attending_offline,
@@ -11488,9 +11496,19 @@ async function loadRegistrationsDashboardData(conferenceId) {
     presentingAuthor: s.presenting_author ? formatNameEmail(s.presenting_author) : null,
   }));
 
+  // The Tracks that have online posters to download, and how many.
+  const posterTracks = new Map();
+  for (const { isOnlinePoster, trackKey, trackLabel } of rows) {
+    if (!isOnlinePoster) continue;
+    const track = posterTracks.get(trackKey) || { key: trackKey, label: trackLabel, count: 0 };
+    track.count++;
+    posterTracks.set(trackKey, track);
+  }
+
   return {
     conference,
     rows,
+    posterTracks: [...posterTracks.values()].sort((a, b) => a.label.localeCompare(b.label)),
     counts: {
       accepted: Number(statusCounts.rows[0].accepted_count),
       fcrpSubmitted: Number(statusCounts.rows[0].fcrp_count),
@@ -11514,6 +11532,7 @@ app.get("/chair/dashboard/registrations/:id", checkChairAuth, async (req, res) =
     return res.render("chair/registrations.ejs", {
       conference: data.conference,
       rows: data.rows,
+      posterTracks: data.posterTracks,
       counts: data.counts,
       message: req.query.message || null,
     });
@@ -11555,6 +11574,7 @@ async function loadOnlinePoster(submissionId) {
     paperId: formatPaperId(paper.paper_number) || "—",
     title: paper.title,
     track: paper.group_name ? `${paper.group_name}: ${paper.track_name}` : paper.track_name,
+    trackOnly: paper.group_name,
     videoLink: /^https?:\/\//i.test(paper.link_to_video || "") ? paper.link_to_video : null,
     driveVideoId: driveFileIdFromLink(paper.link_to_video),
     authors: lowered.map((email, i) => ({
@@ -11608,6 +11628,56 @@ app.get("/online-poster/:id/video", async (req, res) => {
   }
 });
 
+// The printed poster names the Track only, without the subject area.
+function printablePoster(poster) {
+  return createPosterPdf({
+    ...poster,
+    track: poster.trackOnly,
+    authors: poster.authors.map((a) => a.name),
+    url: `${getAppUrl() || "https://cmt.dei.ac.in"}/online-poster/${poster.submissionId}`,
+  });
+}
+
+// The posters of the chosen Tracks' online poster presentations, in one .zip
+// with each file named after its Paper ID. ?tracks= takes the keys listed in
+// posterTracks, once per Track.
+app.get("/chair/dashboard/posters/:id/download", checkChairAuth, conferenceOperationCooldown("posters-download", 10), async (req, res) => {
+  if (!(await chairOwnsConference(req.user.email, req.params.id))) {
+    return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+  }
+  const back = (message) => res.redirect(`/chair/dashboard/registrations/${req.params.id}?message=${encodeURIComponent(message)}`);
+  try {
+    const chosen = new Set([req.query.tracks ?? []].flat().map(String));
+    if (!chosen.size) return back("Please select at least one Track.");
+    const data = await loadRegistrationsDashboardData(req.params.id);
+    const papers = data.rows.filter((row) => row.isOnlinePoster && chosen.has(row.trackKey));
+    if (!papers.length) return back("The selected Tracks have no registered online poster presentations.");
+
+    // Every poster is made before anything is sent, so that a failure shows
+    // up as a message instead of a .zip with a poster missing.
+    const files = [];
+    for (const paper of papers) {
+      const poster = await loadOnlinePoster(paper.submissionId);
+      files.push({ name: `${/^\d+$/.test(paper.paperId) ? paper.paperId : paper.submissionId}.pdf`, content: await streamToBuffer(printablePoster(poster)) });
+    }
+
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", 'attachment; filename="online-posters.zip"');
+    const archive = new ZipArchive();
+    archive.on("error", (err) => {
+      console.error("Error building the posters zip:", err);
+      res.destroy();
+    });
+    archive.pipe(res);
+    for (const { name, content } of files) archive.append(content, { name });
+    await archive.finalize();
+  } catch (err) {
+    console.error("Error creating the posters:", err);
+    if (res.headersSent) return res.destroy();
+    return back("Error creating the posters. Nothing was downloaded.");
+  }
+});
+
 // A 2 ft x 3 ft PDF with a QR code for the paper's online-poster page.
 app.get("/chair/dashboard/poster/:id", checkChairAuth, async (req, res) => {
   try {
@@ -11616,11 +11686,7 @@ app.get("/chair/dashboard/poster/:id", checkChairAuth, async (req, res) => {
     if (!(await chairOwnsConference(req.user.email, poster.conferenceId))) {
       return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
     }
-    const pdf = createPosterPdf({
-      ...poster,
-      authors: poster.authors.map((a) => a.name),
-      url: `${getAppUrl() || "https://cmt.dei.ac.in"}/online-poster/${poster.submissionId}`,
-    });
+    const pdf = printablePoster(poster);
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `attachment; filename="poster-${poster.paperId.replace(/\D/g, "") || "paper"}.pdf"`);
     return await pipeline(pdf, res);

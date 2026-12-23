@@ -62,6 +62,9 @@
               <i class="bi bi-envelope"></i> Send Registration Reminder
             </button>
           </form>
+          <button type="button" class="btn btn-outline-primary" data-bs-toggle="modal" data-bs-target="#downloadPostersModal" <%= posterTracks.length ? '' : 'disabled' %>>
+            <i class="bi bi-download"></i> Download Posters in Bulk
+          </button>
         </div>
         <div class="col-md-4">
           <div class="form-group">
@@ -174,8 +177,44 @@
       <% } %>
     </div>
 
+    <div class="modal fade" id="downloadPostersModal" tabindex="-1" aria-labelledby="downloadPostersTitle" aria-hidden="true">
+      <div class="modal-dialog modal-dialog-centered">
+        <form class="modal-content" id="downloadPostersForm" method="GET" action="/chair/dashboard/posters/<%= conference.conference_id %>/download">
+          <div class="modal-header">
+            <h5 class="modal-title" id="downloadPostersTitle">Download Posters in Bulk</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+          </div>
+          <div class="modal-body">
+            <p>Select the Tracks. The ZIP file will have one poster with its QR code for every registered <strong>online poster presentation</strong>, named after the Paper ID.</p>
+            <% posterTracks.forEach(function(track, i) { %>
+              <div class="form-check">
+                <input class="form-check-input" type="checkbox" name="tracks" value="<%= track.key %>" id="posterTrack<%= i %>" checked>
+                <label class="form-check-label" for="posterTrack<%= i %>"><%= track.label %> (<%= track.count %> <%= track.count === 1 ? 'poster' : 'posters' %>)</label>
+              </div>
+            <% }); %>
+            <div class="text-danger mt-2 d-none" id="downloadPostersError">Please select at least one Track.</div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+            <button type="submit" class="btn btn-primary"><i class="bi bi-download"></i> Download ZIP</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <script>
       // Must come before script.js, so these run ahead of its loading modal.
+      // A download never leaves the page, so that modal would stay open.
+      document.getElementById('downloadPostersForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const chosen = this.querySelectorAll('input[name="tracks"]:checked').length;
+        document.getElementById('downloadPostersError').classList.toggle('d-none', chosen > 0);
+        if (!chosen) return;
+        this.submit();
+        bootstrap.Modal.getInstance(document.getElementById('downloadPostersModal')).hide();
+        Swal.fire({ icon: 'info', title: 'Preparing the posters', text: 'The download will start on its own. This can take a minute if there are many posters.', timer: 6000 });
+      });
       document.querySelectorAll('form.reminder-form').forEach(function (form) {
         form.addEventListener('submit', async function (e) {
           e.preventDefault();

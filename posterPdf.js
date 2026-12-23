@@ -23,10 +23,13 @@ const DARK = "#1b1f24";
 const GREY = "#495057";
 
 // Draws text centred in a box, at the largest size (up to maxSize) that fits.
-function drawFitted(doc, text, { font, color, y, height, maxSize, minSize = 18 }) {
+// With oneLineMin, it is shrunk to stay on one line, and only wraps if that
+// would make it smaller than oneLineMin.
+function drawFitted(doc, text, { font, color, y, height, maxSize, minSize = 18, oneLineMin }) {
   doc.font(font);
   const options = { width: CONTENT_WIDTH, align: "center", lineGap: 4 };
-  const longestWord = String(text).split(/\s+/).reduce((a, b) => (b.length > a.length ? b : a), "");
+  const oneLine = oneLineMin && doc.fontSize(oneLineMin).widthOfString(text) <= CONTENT_WIDTH;
+  const longestWord = oneLine ? text : String(text).split(/\s+/).reduce((a, b) => (b.length > a.length ? b : a), "");
   let size = maxSize;
   for (; size > minSize; size -= 2) {
     doc.fontSize(size);
@@ -59,7 +62,7 @@ export function createPosterPdf({ conferenceTitle, paperId, title, authors, trac
   });
 
   doc.rect(0, 0, POSTER_WIDTH, HEADER_HEIGHT).fill(BLUE);
-  drawFitted(doc, conferenceTitle, { font: BOLD, color: "#ffffff", y: 0.75 * INCH, height: HEADER_HEIGHT - 1.5 * INCH, maxSize: 110 });
+  drawFitted(doc, conferenceTitle, { font: BOLD, color: "#ffffff", y: 0.75 * INCH, height: HEADER_HEIGHT - 1.5 * INCH, maxSize: 110, oneLineMin: 50 });
 
   let y = HEADER_HEIGHT + 0.7 * INCH;
   const block = (text, height, style) => {
