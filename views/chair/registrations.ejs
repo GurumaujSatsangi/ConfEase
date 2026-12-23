@@ -63,7 +63,7 @@
             </button>
           </form>
           <button type="button" class="btn btn-outline-primary" data-bs-toggle="modal" data-bs-target="#downloadPostersModal" <%= posterTracks.length ? '' : 'disabled' %>>
-            <i class="bi bi-download"></i> Download Posters in Bulk
+            <i class="bi bi-qr-code"></i> Download Online Poster QR
           </button>
         </div>
         <div class="col-md-4">
@@ -181,11 +181,11 @@
       <div class="modal-dialog modal-dialog-centered">
         <form class="modal-content" id="downloadPostersForm" method="GET" action="/chair/dashboard/posters/<%= conference.conference_id %>/download">
           <div class="modal-header">
-            <h5 class="modal-title" id="downloadPostersTitle">Download Posters in Bulk</h5>
+            <h5 class="modal-title" id="downloadPostersTitle">Download Online Poster QR</h5>
             <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           </div>
           <div class="modal-body">
-            <p>Select the Tracks. The ZIP file will have one poster with its QR code for every registered <strong>online poster presentation</strong>, named after the Paper ID.</p>
+            <p>Select the Tracks. Each Track is one PDF (7 ft x 3 ft) with the QR codes of all its registered <strong>online poster presentations</strong>. If you select more than one Track, the PDFs come in a ZIP file.</p>
             <% posterTracks.forEach(function(track, i) { %>
               <div class="form-check">
                 <input class="form-check-input" type="checkbox" name="tracks" value="<%= track.key %>" id="posterTrack<%= i %>" checked>
@@ -196,7 +196,7 @@
           </div>
           <div class="modal-footer">
             <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-            <button type="submit" class="btn btn-primary"><i class="bi bi-download"></i> Download ZIP</button>
+            <button type="submit" class="btn btn-primary"><i class="bi bi-download"></i> Download</button>
           </div>
         </form>
       </div>
@@ -213,7 +213,7 @@
         if (!chosen) return;
         this.submit();
         bootstrap.Modal.getInstance(document.getElementById('downloadPostersModal')).hide();
-        Swal.fire({ icon: 'info', title: 'Preparing the posters', text: 'The download will start on its own. This can take a minute if there are many posters.', timer: 6000 });
+        Swal.fire({ icon: 'info', title: 'Preparing the QR codes', text: 'The download will start on its own. This can take a minute if there are many papers.', timer: 6000 });
       });
       document.querySelectorAll('form.reminder-form').forEach(function (form) {
         form.addEventListener('submit', async function (e) {

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { PDFParse } from "pdf-parse";
-import { createPosterPdf } from "../posterPdf.js";
+import { createPosterPdf, createTrackSheetPdf, TRACK_COLORS } from "../posterPdf.js";
 import { readZip } from "../fileChecks.js";
 
 process.env.SKIP_AUTOLISTEN = "1";
@@ -140,7 +140,7 @@ test("the conference title stays on one line of the poster", async () => {
   assert.ok((await text(long)).replace(/\s+/g, " ").includes(long), "a title too long for one line wraps and is not cut");
 });
 
-test("the chair downloads the online posters of the chosen Tracks as a .zip named by Paper ID", async () => {
+test("the chair downloads one QR sheet per chosen Track, as a PDF or as a .zip of PDFs", async () => {
   const token = tokenFor(chairEmail);
   const path = `/chair/dashboard/posters/${conferenceId}/download`;
   const otherGroup = (await pool.query("insert into conference_groups (conference_id, group_name) values ($1,'School') returning group_id", [conferenceId])).rows[0].group_id;
@@ -159,20 +159,29 @@ test("the chair downloads the online posters of the chosen Tracks as a .zip name
   await add(23, trackId, "Submitted Final Camera Ready Paper for Oral Presentation", "Online");
   await add(24, null, poster, "Online");
 
-  const names = async (query) => {
-    const res = await get(`${path}?${query}`, { token });
-    assert.equal(res.headers.get("content-type"), "application/zip");
-    const file = join(tmpdir(), `posters-${crypto.randomUUID()}.zip`);
-    await writeFile(file, Buffer.from(await res.arrayBuffer()));
-    try {
-      return (await readZip(file)).map((entry) => entry.fileName).sort();
-    } finally {
-      await unlink(file);
-    }
-  };
-  assert.deepEqual(await names(`tracks=${groupId}`), ["0007.pdf", "0008.pdf", "0021.pdf"]);
-  assert.deepEqual(await names(`tracks=${otherGroup}`), ["0020.pdf"]);
-  assert.deepEqual(await names(`tracks=${groupId}&tracks=${otherGroup}&tracks=none`), ["0007.pdf", "0008.pdf", "0020.pdf", "0021.pdf", "0024.pdf"]);
+  const textOf = async (data) => (await new PDFParse({ data }).getText()).text.replace(/\s+/g, " ");
+  const ids = (text) => [...text.matchAll(/Paper ID: (\d+)/g)].map((match) => match[1]);
+
+  const single = await get(`${path}?tracks=${groupId}`, { token });
+  assert.equal(single.headers.get("content-type"), "application/pdf");
+  assert.match(single.headers.get("content-disposition"), /filename="Computing\.pdf"/);
+  const sheet = Buffer.from(await single.arrayBuffer());
+  assert.match(sheet.toString("latin1"), /\/MediaBox \[0 0 6048 2592\]/, "84 x 36 inches at 72 points per inch");
+  const text = await textOf(sheet);
+  assert.deepEqual(ids(text), ["0007", "0008", "0021"], "online posters only, by Paper ID");
+  assert.match(text, /^Computing Virtual Posters /);
+  for (const part of ["SEEING <B>THINGS</B> WITH Α-NETWORKS", "ASHA\u00a0POSTER, RAVI\u00a0POSTER".replace(/\s/g, " ")]) assert.ok(text.includes(part), `missing: ${part}`);
+  for (const part of ["Vision", "ONLINE_POSTER_TEST_", "https://"]) assert.ok(!text.includes(part), `must be left out: ${part}`);
+
+  const zip = await get(`${path}?tracks=${groupId}&tracks=${otherGroup}&tracks=none`, { token });
+  assert.equal(zip.headers.get("content-type"), "application/zip");
+  const file = join(tmpdir(), `posters-${crypto.randomUUID()}.zip`);
+  await writeFile(file, Buffer.from(await zip.arrayBuffer()));
+  try {
+    assert.deepEqual((await readZip(file)).map((entry) => entry.fileName).sort(), ["Computing.pdf", "No Track.pdf", "School.pdf"]);
+  } finally {
+    await unlink(file);
+  }
 
   const message = async (url, as = token) => decodeURIComponent((await get(url, { token: as })).headers.get("location"));
   assert.match(await message(path), /select at least one Track/);
@@ -181,6 +190,30 @@ test("the chair downloads the online posters of the chosen Tracks as a .zip name
 
   const page = await (await get(`/chair/dashboard/registrations/${conferenceId}`, { token })).text();
   for (const label of ["Computing (3 posters)", "School (1 poster)", "No Track (1 poster)"]) assert.ok(page.includes(label), label);
+});
+
+test("a Track sheet holds 16 papers a page, cuts nothing off and has its own colour", async () => {
+  const papers = (count) => Array.from({ length: count }, (_, i) => ({
+    paperId: String(i + 1).padStart(4, "0"),
+    title: `Paper ${i + 1} on Interdisciplinary Characterisation of Electroencephalographic Signals`,
+    authors: ["Placeholder Author Four", "Longfirstname Middlename Verylongsurnameexample"],
+    url: `https://example.com/${i + 1}`,
+  }));
+  const read = async (count, colorIndex) => {
+    const data = await buffer(createTrackSheetPdf({ track: "Track 1", papers: papers(count), colorIndex }));
+    const parsed = await new PDFParse({ data }).getText();
+    return { pages: parsed.total, text: parsed.text.replace(/\s+/g, " ") };
+  };
+  for (const [count, pages] of [[1, 1], [7, 1], [14, 1], [16, 1], [17, 2], [33, 3]]) {
+    const sheet = await read(count, count);
+    assert.equal(sheet.pages, pages, `${count} papers`);
+    assert.equal(sheet.text.split("Paper ID:").length - 1, count);
+    // A word split across two lines would not match.
+    for (const word of ["INTERDISCIPLINARY CHARACTERISATION OF ELECTROENCEPHALOGRAPHIC SIGNALS", "PLACEHOLDER AUTHOR FOUR, LONGFIRSTNAME MIDDLENAME VERYLONGSURNAMEEXAMPLE"]) {
+      assert.equal(sheet.text.split(word).length - 1, count, `${word} on ${count} cards`);
+    }
+  }
+  assert.equal(new Set(TRACK_COLORS.map((color) => color.main)).size, TRACK_COLORS.length);
 });
 
 test("another chair cannot download the poster, and an unregistered paper has none", async () => {

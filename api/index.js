@@ -31,7 +31,7 @@ import os from "os";
 import { pipeline } from "stream/promises";
 import { uploadToDrive, deleteDriveFile, isDriveConfigured, driveFileIdFromLink, openDriveFile } from "../drive.js";
 import { buffer as streamToBuffer } from "node:stream/consumers";
-import { createPosterPdf } from "../posterPdf.js";
+import { createPosterPdf, createTrackSheetPdf } from "../posterPdf.js";
 import { readZip, paperNumberFromReportName } from "../fileChecks.js";
 
 // Conference descriptions are rich text from the chair editor. Only safe formatting is kept.
@@ -11628,19 +11628,12 @@ app.get("/online-poster/:id/video", async (req, res) => {
   }
 });
 
-// The printed poster names the Track only, without the subject area.
-function printablePoster(poster) {
-  return createPosterPdf({
-    ...poster,
-    track: poster.trackOnly,
-    authors: poster.authors.map((a) => a.name),
-    url: `${getAppUrl() || "https://cmt.dei.ac.in"}/online-poster/${poster.submissionId}`,
-  });
-}
+// What the printed QR codes open.
+const onlinePosterUrl = (poster) => `${getAppUrl() || "https://cmt.dei.ac.in"}/online-poster/${poster.submissionId}`;
 
-// The posters of the chosen Tracks' online poster presentations, in one .zip
-// with each file named after its Paper ID. ?tracks= takes the keys listed in
-// posterTracks, once per Track.
+// The Track sheets: one PDF per chosen Track with the QR codes of all its
+// online poster presentations. One Track downloads as a PDF, more as a .zip.
+// ?tracks= takes the keys listed in posterTracks, once per Track.
 app.get("/chair/dashboard/posters/:id/download", checkChairAuth, conferenceOperationCooldown("posters-download", 10), async (req, res) => {
   if (!(await chairOwnsConference(req.user.email, req.params.id))) {
     return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
@@ -11650,31 +11643,45 @@ app.get("/chair/dashboard/posters/:id/download", checkChairAuth, conferenceOpera
     const chosen = new Set([req.query.tracks ?? []].flat().map(String));
     if (!chosen.size) return back("Please select at least one Track.");
     const data = await loadRegistrationsDashboardData(req.params.id);
-    const papers = data.rows.filter((row) => row.isOnlinePoster && chosen.has(row.trackKey));
-    if (!papers.length) return back("The selected Tracks have no registered online poster presentations.");
+    if (!data.posterTracks.some((track) => chosen.has(track.key))) return back("The selected Tracks have no registered online poster presentations.");
 
-    // Every poster is made before anything is sent, so that a failure shows
-    // up as a message instead of a .zip with a poster missing.
+    // Every sheet is made before anything is sent, so that a failure shows
+    // up as a message instead of a .zip with a sheet missing.
     const files = [];
-    for (const paper of papers) {
-      const poster = await loadOnlinePoster(paper.submissionId);
-      files.push({ name: `${/^\d+$/.test(paper.paperId) ? paper.paperId : paper.submissionId}.pdf`, content: await streamToBuffer(printablePoster(poster)) });
+    // The colour comes from the position among all the Tracks, so it does not
+    // depend on which ones were selected.
+    for (const [colorIndex, track] of data.posterTracks.entries()) {
+      if (!chosen.has(track.key)) continue;
+      const rows = data.rows
+        .filter((row) => row.isOnlinePoster && row.trackKey === track.key)
+        .sort((a, b) => String(a.paperId).localeCompare(String(b.paperId), "en", { numeric: true }));
+      const papers = [];
+      for (const row of rows) {
+        const poster = await loadOnlinePoster(row.submissionId);
+        papers.push({ paperId: poster.paperId, title: poster.title, authors: poster.authors.map((a) => a.name), url: onlinePosterUrl(poster) });
+      }
+      const heading = track.key === "none" ? data.conference.title : track.label;
+      const content = await streamToBuffer(createTrackSheetPdf({ track: heading, papers, colorIndex }));
+      const base = track.label.replace(/[^\p{L}\p{N}\p{M}()&,-]+/gu, " ").trim().slice(0, 100) || "Track";
+      const name = files.some((file) => file.name === `${base}.pdf`) ? `${base} (${track.key}).pdf` : `${base}.pdf`;
+      files.push({ name, content });
     }
 
-    res.setHeader("Content-Type", "application/zip");
-    res.setHeader("Content-Disposition", 'attachment; filename="online-posters.zip"');
+    if (files.length === 1) return res.attachment(files[0].name).send(files[0].content);
+
+    res.attachment("online-poster-qr.zip");
     const archive = new ZipArchive();
     archive.on("error", (err) => {
-      console.error("Error building the posters zip:", err);
+      console.error("Error building the poster QR zip:", err);
       res.destroy();
     });
     archive.pipe(res);
     for (const { name, content } of files) archive.append(content, { name });
     await archive.finalize();
   } catch (err) {
-    console.error("Error creating the posters:", err);
+    console.error("Error creating the poster QR sheets:", err);
     if (res.headersSent) return res.destroy();
-    return back("Error creating the posters. Nothing was downloaded.");
+    return back("Error creating the QR sheets. Nothing was downloaded.");
   }
 });
 
@@ -11686,7 +11693,8 @@ app.get("/chair/dashboard/poster/:id", checkChairAuth, async (req, res) => {
     if (!(await chairOwnsConference(req.user.email, poster.conferenceId))) {
       return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
     }
-    const pdf = printablePoster(poster);
+    // The printed poster names the Track only, without the subject area.
+    const pdf = createPosterPdf({ ...poster, track: poster.trackOnly, authors: poster.authors.map((a) => a.name), url: onlinePosterUrl(poster) });
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `attachment; filename="poster-${poster.paperId.replace(/\D/g, "") || "paper"}.pdf"`);
     return await pipeline(pdf, res);
