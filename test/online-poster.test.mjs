@@ -170,7 +170,7 @@ test("the chair downloads one QR sheet per chosen Track, as a PDF or as a .zip o
   const text = await textOf(sheet);
   assert.deepEqual(ids(text), ["0007", "0008", "0021"], "online posters only, by Paper ID");
   assert.match(text, /^Computing Virtual Posters /);
-  for (const part of ["SEEING <B>THINGS</B> WITH Α-NETWORKS", "ASHA\u00a0POSTER, RAVI\u00a0POSTER".replace(/\s/g, " ")]) assert.ok(text.includes(part), `missing: ${part}`);
+  for (const part of ["SEEING <B>THINGS</B> WITH α-NETWORKS", "ASHA\u00a0POSTER, RAVI\u00a0POSTER".replace(/\s/g, " ")]) assert.ok(text.includes(part), `missing: ${part}`);
   for (const part of ["Vision", "ONLINE_POSTER_TEST_", "https://"]) assert.ok(!text.includes(part), `must be left out: ${part}`);
 
   const zip = await get(`${path}?tracks=${groupId}&tracks=${otherGroup}&tracks=none`, { token });

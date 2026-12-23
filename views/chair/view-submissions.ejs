@@ -111,6 +111,59 @@
           </ul>
         </div>
 
+        <div class="dropdown d-inline-block mb-3 ms-2">
+          <button class="btn btn-outline-primary dropdown-toggle" type="button" id="abstractBookDropdown" data-bs-toggle="dropdown" aria-expanded="false">
+            <i class="bi bi-journal-text"></i> Download Abstract Book
+          </button>
+          <ul class="dropdown-menu" aria-labelledby="abstractBookDropdown">
+            <li><a class="dropdown-item abstract-book-link" href="/chair/dashboard/abstract-book/<%= confdata.conference_id %>?format=docx">Word (.docx)</a></li>
+            <li><a class="dropdown-item abstract-book-link" href="/chair/dashboard/abstract-book/<%= confdata.conference_id %>?format=pdf">PDF (.pdf)</a></li>
+          </ul>
+        </div>
+        <script>
+          document.querySelectorAll('.abstract-book-link').forEach(function (link) {
+            link.addEventListener('click', async function (e) {
+              e.preventDefault();
+              Swal.fire({
+                title: 'Preparing the abstract book', allowOutsideClick: false, showConfirmButton: false, didOpen: () => Swal.showLoading(),
+                text: 'It has every submission with a final camera ready paper. This can take a minute because of the photographs.'
+              });
+              try {
+                const res = await fetch(link.href);
+                const check = res.headers.get('X-Abstract-Book-Check');
+                if (!res.ok || !check) {
+                  // The server answers a problem with a page that has the message in its address.
+                  const message = res.status === 429 ? await res.text() : new URL(res.url).searchParams.get('message');
+                  throw new Error(message || 'The abstract book could not be downloaded. Please try again.');
+                }
+                const file = document.createElement('a');
+                file.href = URL.createObjectURL(await res.blob());
+                file.download = 'Book of Abstracts.' + new URL(link.href).searchParams.get('format');
+                file.click();
+                setTimeout(() => URL.revokeObjectURL(file.href), 60000);
+
+                const ids = JSON.parse(decodeURIComponent(check));
+                const notes = [
+                  [ids.casing, 'The abstract was typed in capitals and has been changed to normal sentences. Please check the names in it'],
+                  [ids.names, 'An author has no name in the system'],
+                  [ids.photos, 'A photograph could not be fetched and was left out']
+                ].filter(([list]) => list.length);
+                const box = document.createElement('div');
+                box.className = 'text-start';
+                notes.forEach(([list, note]) => {
+                  const p = document.createElement('p');
+                  p.textContent = note + ': Paper ID ' + list.join(', ') + '.';
+                  box.append(p);
+                });
+                if (notes.length) Swal.fire({ icon: 'warning', title: 'Downloaded. Please check these papers', html: box });
+                else Swal.fire({ icon: 'success', title: 'Abstract book downloaded' });
+              } catch (err) {
+                Swal.fire({ icon: 'error', title: 'Not downloaded', text: err instanceof TypeError ? 'Could not reach the server. Please try again.' : err.message });
+              }
+            });
+          });
+        </script>
+
         <!-- Modal: Import Reviews -->
         <div class="modal fade" id="importReviewsModal" tabindex="-1" aria-hidden="true">
           <div class="modal-dialog modal-dialog-scrollable">

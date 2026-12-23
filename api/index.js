@@ -32,6 +32,7 @@ import { pipeline } from "stream/promises";
 import { uploadToDrive, deleteDriveFile, isDriveConfigured, driveFileIdFromLink, openDriveFile } from "../drive.js";
 import { buffer as streamToBuffer } from "node:stream/consumers";
 import { createPosterPdf, createTrackSheetPdf } from "../posterPdf.js";
+import { cleanAbstract, createAbstractBookPdf, createAbstractBookDocx, fetchAuthorPhoto } from "../abstractBook.js";
 import { readZip, paperNumberFromReportName } from "../fileChecks.js";
 
 // Conference descriptions are rich text from the chair editor. Only safe formatting is kept.
@@ -12240,6 +12241,102 @@ app.post("/chair/dashboard/change-submission-track/:id", checkChairAuth, async (
   );
 
   return res.redirect(`/chair/dashboard/view-submissions/${conferenceId}?message=Subject Area updated successfully.`);
+});
+
+// The papers printed in the abstract book: those whose final camera ready
+// paper is in, including the ones already presented or scored since.
+const ABSTRACT_BOOK_STATUSES = [...REGISTRATION_STATUSES, "Presentation Completed", "Poster Scored"];
+
+// "5–7 January 2027", "30 January – 2 February 2027", or one date.
+function formatDateRange(start, end) {
+  if (!start || !end || formatDateISO(start) === formatDateISO(end)) return start || end ? formatLongDate(start || end) : "";
+  const [from, to] = [formatLongDate(start).split(" "), formatLongDate(end).split(" ")];
+  if (from[2] !== to[2]) return `${from.join(" ")} – ${to.join(" ")}`;
+  if (from[1] !== to[1]) return `${from[0]} ${from[1]} – ${to.join(" ")}`;
+  return `${from[0]}–${to.join(" ")}`;
+}
+
+// The abstract book's content, plus the Paper IDs the chair should look at:
+// abstracts whose capitals were rewritten, authors without a name, and photos
+// that could not be fetched.
+async function loadAbstractBook(conferenceId) {
+  const conference = (await pool.query("select title, conference_start_date, conference_end_date from conferences where conference_id = $1", [conferenceId])).rows[0];
+  const submissions = (await pool.query(
+    `select s.submission_id, s.paper_number, s.title, s.abstract, s.primary_author, s.co_authors, g.group_name
+     from submissions s
+     left join conference_tracks t on t.track_id = s.track_id
+     left join conference_groups g on g.group_id = t.group_id
+     where s.conference_id = $1 and s.submission_status = ANY($2)`,
+    [conferenceId, ABSTRACT_BOOK_STATUSES]
+  )).rows;
+  submissions.sort((a, b) =>
+    (a.group_name == null) - (b.group_name == null) ||
+    String(a.group_name).localeCompare(String(b.group_name), "en", { numeric: true }) ||
+    (a.paper_number ?? Infinity) - (b.paper_number ?? Infinity) || 0);
+
+  const emailsOf = (s) => [...new Set([s.primary_author, ...(s.co_authors || [])].map((e) => String(e || "").trim().toLowerCase()).filter(Boolean))];
+  const users = (await pool.query("select lower(email) as email, name, affiliation from users where lower(email) = ANY($1)", [[...new Set(submissions.flatMap(emailsOf))]])).rows;
+  const userByEmail = Object.fromEntries(users.map((u) => [u.email, u]));
+  const details = (await pool.query("select submission_id, lower(email) as email, name, photo_url from registration_co_authors where submission_id = ANY($1)", [submissions.map((s) => s.submission_id)])).rows;
+  const detailByKey = Object.fromEntries(details.map((d) => [`${d.submission_id} ${d.email}`, d]));
+
+  const check = { casing: [], names: [], photos: [] };
+  const photoJobs = [];
+  const papers = submissions.map((s) => {
+    const paperId = formatPaperId(s.paper_number) || "—";
+    if (cleanAbstract(s.abstract).recased) check.casing.push(paperId);
+    const authors = emailsOf(s).map((email) => {
+      const detail = detailByKey[`${s.submission_id} ${email}`];
+      const name = detail?.name?.trim() || userByEmail[email]?.name?.trim();
+      if (!name) check.names.push(paperId);
+      const author = { name: name || "Name not available", affiliation: userByEmail[email]?.affiliation, photo: null };
+      if (detail?.photo_url) photoJobs.push({ author, paperId, url: detail.photo_url });
+      return author;
+    });
+    return { paperId, title: s.title, track: s.group_name, abstract: s.abstract, authors };
+  });
+
+  // A few at a time, so that a big conference does not open hundreds of
+  // connections at once.
+  const queue = photoJobs.values();
+  await Promise.all(Array.from({ length: 10 }, async () => {
+    for (const { author, paperId, url } of queue) {
+      author.photo = await fetchAuthorPhoto(url);
+      if (!author.photo) check.photos.push(paperId);
+    }
+  }));
+  for (const key of Object.keys(check)) check[key] = [...new Set(check[key])].sort();
+  return { book: { conferenceTitle: conference.title || "", dates: formatDateRange(conference.conference_start_date, conference.conference_end_date), papers }, check };
+}
+
+const ABSTRACT_BOOK_FORMATS = {
+  pdf: { create: createAbstractBookPdf, type: "application/pdf" },
+  docx: { create: createAbstractBookDocx, type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" },
+};
+
+// ?format=pdf or ?format=docx
+app.get("/chair/dashboard/abstract-book/:id", checkChairAuth, conferenceOperationCooldown("abstract-book", 10), async (req, res) => {
+  if (!(await chairOwnsConference(req.user.email, req.params.id))) {
+    return res.redirect("/chair/dashboard?message=You are not authorized to manage this conference.");
+  }
+  const back = (message) => res.redirect(`/chair/dashboard/view-submissions/${req.params.id}?message=${encodeURIComponent(message)}`);
+  try {
+    const name = String(req.query.format);
+    if (!Object.hasOwn(ABSTRACT_BOOK_FORMATS, name)) return back("Please choose Word or PDF.");
+    const format = ABSTRACT_BOOK_FORMATS[name];
+    const { book, check } = await loadAbstractBook(req.params.id);
+    if (!book.papers.length) return back("There are no submissions with a final camera ready paper yet.");
+    const file = await format.create(book);
+    // Read by the page after the download. Kept short: proxies limit headers.
+    const short = (ids) => (ids.length > 40 ? [...ids.slice(0, 40), `and ${ids.length - 40} more`] : ids);
+    res.setHeader("X-Abstract-Book-Check", encodeURIComponent(JSON.stringify(Object.fromEntries(Object.entries(check).map(([key, ids]) => [key, short(ids)])))));
+    res.attachment(`Book of Abstracts.${name}`);
+    res.setHeader("Content-Type", format.type);
+    return res.send(file);
+  } catch (err) {
+    console.error("Error creating the abstract book:", err);
+    return back("Error creating the abstract book. Nothing was downloaded.");
+  }
 });
 
 // Lets a chair correct a submission's title, abstract and/or paper PDF at

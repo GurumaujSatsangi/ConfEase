@@ -11,6 +11,10 @@ const fontDir = path.join(path.dirname(createRequire(import.meta.url).resolve("d
 const REGULAR = path.join(fontDir, "DejaVuSansCondensed.ttf");
 const BOLD = path.join(fontDir, "DejaVuSansCondensed-Bold.ttf");
 
+// Greek letters are symbols in a title (α-rhythm, µm), and their capitals
+// would read as different letters.
+export const upperCase = (text) => text.replace(/[^\p{Script=Greek}µ]+/gu, (part) => part.toUpperCase());
+
 const INCH = 72;
 export const POSTER_WIDTH = 24 * INCH;
 export const POSTER_HEIGHT = 36 * INCH;
@@ -123,13 +127,13 @@ function cardLayout(width) {
 // Non-breaking spaces keep a name on one line. Very long names may wrap, so
 // that one of them does not shrink the text of the whole Track.
 function sheetAuthorName(name) {
-  const text = name.trim().replace(/\s+/g, " ").toUpperCase();
+  const text = upperCase(name.trim().replace(/\s+/g, " "));
   return text.length <= 26 ? text.replaceAll(" ", "\u00a0") : text;
 }
 
 function paperTextBlocks(doc, paper, { width }, scale) {
   return [
-    { text: paper.title.toUpperCase(), font: BOLD, size: 30 * scale, color: DARK, after: 14 * scale },
+    { text: upperCase(paper.title), font: BOLD, size: 30 * scale, color: DARK, after: 14 * scale },
     { text: paper.authors.map(sheetAuthorName).join(", "), font: REGULAR, size: 24 * scale, color: GREY, after: 0 },
   ].map((block) => {
     doc.font(block.font).fontSize(block.size);
